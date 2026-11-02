@@ -513,6 +513,8 @@ export default function Overview({
         />
       </div>
 
+      <DailyUpdates key={focus?.update ? `u${focus.nonce}` : "updates"} initialSelected={focus?.update} />
+
       <DecisionsCard now={now} onOpen={onOpen} onShowHistory={showHistory} historyOpen={historyOpen} />
 
       <DecisionHistory
@@ -522,8 +524,6 @@ export default function Overview({
         onOpen={onOpen}
         initialSelected={focus?.decision}
       />
-
-      <DailyUpdates key={focus?.update ? `u${focus.nonce}` : "updates"} initialSelected={focus?.update} />
 
       <div className="grid grid-cols-1 gap-5 desk:grid-cols-2">
         <Card>
