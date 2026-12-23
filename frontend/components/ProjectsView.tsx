@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   byDue,
+  dailyUpdates,
   departments,
   PROJECT_PRIORITIES,
   projectStatus,
@@ -21,7 +22,7 @@ import { api, ApiError, errorMessage, getSessionUser, type ProjectPatch } from "
 import { applyProject, loadMoreProjectHistory, loadProjectHistory, memberId, mutate, nowMs, numericId, SCOPES, useStore, type Scope } from "@/lib/store";
 import { addDaysIso, isoToLocalDate, minutesBetween } from "@/lib/serverClock";
 import { Combobox, DateField } from "./FormControls";
-import { useNow } from "./hooks";
+import { useNow, useToday } from "./hooks";
 import type { OpenRef } from "./Overview";
 import { addDays, control, dueText, NewTaskForm, taskGroup } from "./TasksView";
 import { barColor, ConfirmDialog, Modal, ProgressBar, Spinner, StatusBadge } from "./ui";
@@ -93,9 +94,10 @@ const STATUS_FILTERS: { value: ProjectStatus | "all"; label: string }[] = [
   { value: "not-started", label: "Not started" },
 ];
 
-type Sort = "attention" | "deadline" | "progress" | "name";
+type Sort = "worked" | "attention" | "deadline" | "progress" | "name";
 
 const SORTS: { value: Sort; label: string }[] = [
+  { value: "worked", label: "Most worked today" },
   { value: "attention", label: "Needs attention first" },
   { value: "deadline", label: "Deadline soonest" },
   { value: "progress", label: "Most progress" },
@@ -111,13 +113,35 @@ const byDeadline = (a: Project, b: Project) =>
   a.endOffset === null || b.endOffset === null ? Number(a.endOffset === null) - Number(b.endOffset === null) : a.endOffset - b.endOffset;
 
 // Every sort ends with the name, so equal values (no deadline, same progress) always come out in the same order.
-const sorters: Record<Sort, (a: Project, b: Project) => number> = {
+const sorters: Record<Exclude<Sort, "worked">, (a: Project, b: Project) => number> = {
   attention: (a, b) =>
     attentionRank.indexOf(projectStatus(a)) - attentionRank.indexOf(projectStatus(b)) || byDeadline(a, b) || byName(a, b),
   deadline: (a, b) => byDeadline(a, b) || byName(a, b),
   progress: (a, b) => b.done - a.done || byDeadline(a, b) || byName(a, b),
   name: byName,
 };
+
+/**
+ * Work recorded on each project for one day: the distinct employees who logged a task (work date = that day) or a
+ * daily work summary for it, and how many tasks. A person with both counts once. Only recorded work, never page views.
+ */
+function workOn(day: string | null) {
+  const byProject = new Map<string, { people: Set<string>; tasks: number }>();
+  if (!day) return byProject;
+  const entry = (id: string) => {
+    let e = byProject.get(id);
+    if (!e) byProject.set(id, (e = { people: new Set(), tasks: 0 }));
+    return e;
+  };
+  for (const t of tasks) {
+    if (t.workDate !== day) continue;
+    const e = entry(t.projectId);
+    e.people.add(t.ownerId);
+    e.tasks++;
+  }
+  for (const u of dailyUpdates) if (u.date === day) entry(u.projectId).people.add(u.employeeId);
+  return byProject;
+}
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -161,6 +185,7 @@ function timeLeft(p: Project) {
 const sectionTitle = "text-sm font-semibold uppercase tracking-wider text-muted";
 const tile = "rounded-lg bg-track/50 px-3.5 py-2.5";
 const outlineBtn = "rounded-lg border border-line bg-surface px-4 text-[15px] hover:bg-track/50";
+const panel = "rounded-xl border border-line bg-surface p-5 shadow-sm";
 
 function Tile({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
@@ -174,12 +199,10 @@ function Tile({ label, children }: { label: ReactNode; children: ReactNode }) {
 function ProjectCard({
   p,
   now,
-  active,
   onSelect,
 }: {
   p: Project;
   now: Date | null;
-  active: boolean;
   onSelect: () => void;
 }) {
   const status = projectStatus(p);
@@ -187,10 +210,7 @@ function ProjectCard({
   return (
     <button
       onClick={onSelect}
-      aria-pressed={active}
-      className={`w-full rounded-xl border px-4 py-3 text-left shadow-sm card-hover ${
-        active ? "border-ink bg-accent/10" : "border-line bg-surface"
-      }`}
+      className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-left shadow-sm card-hover"
     >
       <div className="flex items-start justify-between gap-3">
         <h3 className="pt-0.5 text-base font-bold">{p.name}</h3>
@@ -956,18 +976,156 @@ function FieldMessage({ id, message }: { id: string; message?: string }) {
   );
 }
 
+/**
+ * "All Projects" menu in the project header: search by name and jump straight to another project.
+ * Type to filter, arrow keys to move, Enter to open, Escape or a click outside to close.
+ */
+function ProjectPicker({ currentId, onPick }: { currentId: string; onPick: (id: string) => void }) {
+  const listId = useId();
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+
+  const all = [...projects].sort(byName);
+  const q = query.trim().replace(/\s+/g, " ").toLowerCase();
+  const matches = q ? all.filter((p) => p.name.toLowerCase().includes(q)) : all;
+
+  // On open: focus the search box and bring the current project into view in the list.
+  useEffect(() => {
+    if (!open) return;
+    searchRef.current?.focus();
+    listRef.current?.children[active]?.scrollIntoView({ block: "nearest" });
+    const onDown = (e: PointerEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the menu opens, not on every highlight move
+  }, [open]);
+
+  const toggle = () => {
+    if (open) return setOpen(false);
+    setQuery("");
+    setActive(Math.max(0, all.findIndex((p) => p.id === currentId)));
+    setOpen(true);
+  };
+  const close = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+  const pick = (id: string) => {
+    setOpen(false);
+    if (id !== currentId) onPick(id);
+  };
+  const move = (to: number) => {
+    const next = (to + matches.length) % Math.max(matches.length, 1);
+    setActive(next);
+    listRef.current?.children[next]?.scrollIntoView({ block: "nearest" });
+  };
+
+  return (
+    <div ref={rootRef} className="relative min-w-0 flex-1 sm:w-56 sm:flex-none">
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={toggle}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        className={`${control} flex w-full items-center justify-between gap-2 text-left font-medium`}
+      >
+        <span className="truncate">All Projects</span>
+        <svg viewBox="0 0 20 20" fill="currentColor" className={`h-4 w-4 shrink-0 text-muted transition-transform ${open ? "rotate-180" : ""}`} aria-hidden>
+          <path d="M5.2 7.4a.75.75 0 0 1 1.06.04L10 11.4l3.74-3.96a.75.75 0 1 1 1.1 1.02l-4.3 4.55a.75.75 0 0 1-1.1 0l-4.3-4.55a.75.75 0 0 1 .06-1.06Z" />
+        </svg>
+      </button>
+      {open && (
+        <div className="absolute left-0 z-30 mt-1 w-[min(20rem,calc(100vw-2rem))] rounded-lg border border-line bg-surface shadow-lg sm:left-auto sm:right-0">
+          <div className="border-b border-line p-2">
+            <input
+              ref={searchRef}
+              role="combobox"
+              aria-expanded
+              aria-controls={listId}
+              aria-autocomplete="list"
+              aria-activedescendant={matches[active] ? `${listId}-${active}` : undefined}
+              aria-label="Search projects"
+              autoComplete="off"
+              value={query}
+              placeholder="Search projects"
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActive(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  move(active + (e.key === "ArrowDown" ? 1 : -1));
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (matches[active]) pick(matches[active].id);
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  close();
+                } else if (e.key === "Tab") {
+                  setOpen(false);
+                }
+              }}
+              className={`${control} w-full placeholder:text-muted`}
+            />
+          </div>
+          <ul ref={listRef} id={listId} role="listbox" aria-label="Projects" className="max-h-72 overflow-y-auto py-1 text-[15px]">
+            {matches.map((p, i) => {
+              const current = p.id === currentId;
+              return (
+                <li
+                  key={p.id}
+                  id={`${listId}-${i}`}
+                  role="option"
+                  aria-selected={current}
+                  onMouseDown={(e) => e.preventDefault()} // keep focus in the search box
+                  onMouseEnter={() => setActive(i)}
+                  onClick={() => pick(p.id)}
+                  className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 ${
+                    i === active ? "bg-track/70" : current ? "bg-accent/10" : ""
+                  } ${current ? "font-semibold" : ""}`}
+                >
+                  <span className="truncate">{p.name}</span>
+                  {current && (
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 shrink-0 text-st-blue" aria-hidden>
+                      <path d="m4.5 10.5 3.5 3.5 7.5-8" />
+                    </svg>
+                  )}
+                </li>
+              );
+            })}
+            {matches.length === 0 && <li className="px-3.5 py-2 text-muted">{all.length ? "No projects match." : "No projects yet."}</li>}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ProjectDetail({
   p,
   now,
   onOpenTask,
   onAddTask,
   onEdit,
+  onBack,
+  onSwitch,
 }: {
   p: Project;
   now: Date | null;
   onOpenTask: (id: string) => void;
   onAddTask: () => void;
   onEdit: () => void;
+  onBack: () => void; // back to the list of all projects
+  onSwitch: (id: string) => void; // show another project's details in place
 }) {
   const [objective, setObjective] = useState("");
   const candidates = team.filter((m) => !p.members.some((x) => x.name === m.name));
@@ -1038,34 +1196,55 @@ function ProjectDetail({
   };
 
   return (
-    <article className="rounded-xl border border-line bg-surface p-5 shadow-sm">
-      {error && (
-        <p role="alert" className="mb-4 rounded-lg bg-st-red/8 px-3 py-2 text-sm font-medium text-st-red-strong">
-          {error}
-        </p>
-      )}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h2 className="text-2xl font-bold leading-tight tracking-tight">{p.name}</h2>
+    <article className="space-y-5">
+      {/* Header, one row: back to the list | project name | switch project | edit. Wraps on narrow screens. */}
+      <section className={panel}>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md text-sm font-medium text-muted hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-st-blue/40"
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden>
+              <path d="M12.5 4.5 7 10l5.5 5.5" />
+            </svg>
+            Back to Projects
+          </button>
+          <span className="hidden h-6 w-px shrink-0 bg-line sm:block" aria-hidden />
+          <h2 className="min-w-0 flex-1 basis-full break-words text-2xl font-bold leading-tight tracking-tight sm:basis-0">{p.name}</h2>
+          <div className="flex w-full gap-2 sm:w-auto">
+            <ProjectPicker currentId={p.id} onPick={onSwitch} />
             <button
               type="button"
               onClick={onEdit}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-sm font-medium text-muted hover:bg-track hover:text-ink"
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-header px-4 text-[15px] font-semibold text-white hover:opacity-90 dark:bg-accent dark:text-header"
             >
               <svg viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4" aria-hidden>
                 <path d="M13.6 2.6a2 2 0 0 1 2.8 0l1 1a2 2 0 0 1 0 2.8l-9.3 9.3a1 1 0 0 1-.46.26l-3.9 1a.75.75 0 0 1-.91-.91l1-3.9a1 1 0 0 1 .26-.46l9.5-9.1Z" />
               </svg>
-              Edit
+              Edit Project
             </button>
           </div>
-          <div className="mt-1.5 flex flex-wrap gap-1.5">
-            {p.client && (
-              <span className="inline-block rounded-full bg-track/70 px-2.5 py-0.5 text-sm text-muted">Client: {p.client}</span>
-            )}
-            <span className="inline-block rounded-full bg-track/70 px-2.5 py-0.5 text-sm text-muted">{p.department}</span>
-          </div>
         </div>
+        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          <span className="inline-block rounded-full border border-line px-2.5 text-[13px] font-semibold leading-6">{p.phase}</span>
+          <StatusBadge status={status} />
+          {p.client && <span className="inline-block rounded-full bg-track/70 px-2.5 py-0.5 text-sm text-muted">Client: {p.client}</span>}
+          <span className="inline-block rounded-full bg-track/70 px-2.5 py-0.5 text-sm text-muted">{p.department}</span>
+          <PriorityPill priority={p.priority} />
+        </div>
+      </section>
+
+      {error && (
+        <p role="alert" className="rounded-lg bg-st-red/8 px-3 py-2 text-sm font-medium text-st-red-strong">
+          {error}
+        </p>
+      )}
+
+      {/* Status, schedule and progress. */}
+      <section className={panel}>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <h3 className={sectionTitle}>Status and progress</h3>
         <div className="flex flex-wrap gap-3">
           <label className="flex flex-col gap-1 text-sm text-muted">
             Priority
@@ -1105,7 +1284,7 @@ function ProjectDetail({
         </ul>
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 desk:grid-cols-6">
         <Tile label="Project lead">
           <select
             value={p.lead}
@@ -1191,8 +1370,13 @@ function ProjectDetail({
           className={`${control} min-w-[12rem] flex-1 placeholder:text-muted`}
         />
       </label>
+      </section>
 
-      <h3 className={`${sectionTitle} mt-6`}>Description</h3>
+      <div className="grid grid-cols-1 items-start gap-5 desk:grid-cols-2">
+      <div className="space-y-5">
+      {/* Overview: description and objectives. */}
+      <section className={panel}>
+      <h3 className={sectionTitle}>Description</h3>
       <p className="mt-2 text-[15px] leading-relaxed">{p.description || <span className="text-muted">No description yet.</span>}</p>
 
       <h3 className={`${sectionTitle} mt-6`}>Key objectives</h3>
@@ -1221,8 +1405,10 @@ function ProjectDetail({
           Add
         </button>
       </form>
+      </section>
 
-      <h3 className={`${sectionTitle} mt-6`}>Team and roles</h3>
+      <section className={panel}>
+      <h3 className={sectionTitle}>Team and roles ({p.members.length})</h3>
       <div className="mt-2">
         <select
           value={selectedMemberKey}
@@ -1302,8 +1488,13 @@ function ProjectDetail({
           </button>
         </form>
       )}
+      </section>
+      </div>
 
-      <div className="mt-6 flex items-center justify-between">
+      <div className="space-y-5">
+      {/* Tasks and deadlines. */}
+      <section className={panel}>
+      <div className="flex items-center justify-between gap-3">
         <h3 className={sectionTitle}>Open work ({openWork.length})</h3>
         <button onClick={onAddTask} className={`${outlineBtn} py-1.5`}>
           Add task
@@ -1342,8 +1533,11 @@ function ProjectDetail({
         })}
         {openWork.length === 0 && <li className="py-4 text-muted">No open tasks.</li>}
       </ul>
+      </section>
 
-      <h3 className={`${sectionTitle} mt-6`}>History</h3>
+      {/* Activity. */}
+      <section className={panel}>
+      <h3 className={sectionTitle}>History</h3>
       <ul className="mt-1 divide-y divide-line">
         {(!feed || feed.status === "loading") && <li className="py-3 text-muted">Loading history...</li>}
         {feed?.status === "ready" && p.history.length === 0 && <li className="py-3 text-muted">No history yet.</li>}
@@ -1383,6 +1577,9 @@ function ProjectDetail({
           </button>
         </div>
       )}
+      </section>
+      </div>
+      </div>
     </article>
   );
 }
@@ -1398,7 +1595,9 @@ export function ProjectsView({
 }) {
   const now = useNow();
   const [mode, setMode] = useState<"cards" | "timeline">("cards");
-  const [sort, setSort] = useState<Sort>("attention");
+  const [sort, setSort] = useState<Sort>("worked");
+  const today = useToday();
+  useStore(); // re-sort when tasks or daily summaries reload
   const [filter, setFilter] = useState<ProjectStatus | "all">("all");
   const [phase, setPhase] = useState<ProjectPhase | "all">("all");
   const [selected, setSelected] = useState<string | null>(focusId);
@@ -1406,16 +1605,18 @@ export function ProjectsView({
   const [addingTaskFor, setAddingTaskFor] = useState<string | null>(null); // project the New Task dialog was opened for
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [notice, setNotice] = useState("");
-  const detailRef = useRef<HTMLDivElement>(null);
-
-  // Arriving with a project chosen: on narrow screens the detail sits below the list, so scroll to it.
-  useEffect(() => {
-    if (focusId && window.innerWidth < 1180) detailRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [focusId]);
 
   // Card counts follow the Health dropdown, so each card's number is exactly what clicking it shows.
   const healthMatches = projects.filter((p) => filter === "all" || projectStatus(p) === filter);
-  const list = healthMatches.filter((p) => phase === "all" || p.phase === phase).sort(sorters[sort]);
+  // "Most worked today": most people working on it today first, then most tasks today; projects with no work today
+  // keep the "needs attention" order below them.
+  const worked = sort === "worked" ? workOn(today) : null;
+  const byWork = (a: Project, b: Project) => {
+    const x = worked?.get(a.id);
+    const y = worked?.get(b.id);
+    return (y?.people.size ?? 0) - (x?.people.size ?? 0) || (y?.tasks ?? 0) - (x?.tasks ?? 0) || sorters.attention(a, b);
+  };
+  const list = healthMatches.filter((p) => phase === "all" || p.phase === phase).sort(sort === "worked" ? byWork : sorters[sort]);
   const phaseCount = (s: ProjectPhase | "all") =>
     s === "all" ? healthMatches.length : healthMatches.filter((p) => p.phase === s).length;
   const filtered = filter !== "all" || phase !== "all";
@@ -1423,7 +1624,9 @@ export function ProjectsView({
     setFilter("all");
     setPhase("all");
   };
-  const current = list.find((p) => p.id === selected) ?? list[0];
+  // The chosen project is looked up among all projects (not the filtered list), so a filter can never hide it.
+  // No project chosen (or it no longer exists) -> the list of all project cards is shown instead.
+  const current = selected === null ? undefined : projects.find((p) => p.id === selected);
   // The New Task dialog belongs to the project it was opened for: showing another project closes it, so its
   // heading, project, employee list and fields can never describe different projects.
   if (addingTaskFor !== null && addingTaskFor !== current?.id) setAddingTaskFor(null);
@@ -1433,11 +1636,16 @@ export function ProjectsView({
     setTimeout(() => setNotice((n) => (n === text ? "" : n)), 4000);
   };
 
+  // Switching between the list and one project replaces the whole page content, so start each at the top.
   const select = (id: string) => {
+    // Project data is already loaded, so switching is instant; one removed since the last refresh can't be shown.
+    if (!projects.some((p) => p.id === id)) return flash("That project is no longer available.");
     setSelected(id);
-    setMode("cards");
-    // On narrow screens the detail sits below the list, so bring it into view.
-    if (window.innerWidth < 1180) setTimeout(() => detailRef.current?.scrollIntoView({ behavior: "smooth" }), 0);
+    window.scrollTo({ top: 0 });
+  };
+  const backToList = () => {
+    setSelected(null);
+    window.scrollTo({ top: 0 });
   };
 
   const toggleBtn = (m: "cards" | "timeline", label: string) => (
@@ -1454,6 +1662,20 @@ export function ProjectsView({
 
   return (
     <div className="space-y-6">
+      {current ? (
+        // One project, full width: the list and its filters are hidden until Back to Projects is clicked.
+        <ProjectDetail
+          key={current.id}
+          p={current}
+          now={now}
+          onOpenTask={(id) => onOpen({ kind: "task", id })}
+          onAddTask={() => setAddingTaskFor(current.id)}
+          onEdit={() => setEditingProject(current)}
+          onBack={backToList}
+          onSwitch={select}
+        />
+      ) : (
+      <>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h2 className="text-[1.625rem] font-bold leading-tight tracking-tight">Projects</h2>
@@ -1522,23 +1744,13 @@ export function ProjectsView({
           {projects.length === 0 ? "No projects yet. Use New project to create the first one." : "No projects match this filter."}
         </p>
       ) : (
-        <div className="grid grid-cols-1 items-start gap-5 desk:grid-cols-[minmax(0,23rem)_minmax(0,1fr)] xl:grid-cols-[minmax(0,25rem)_minmax(0,1fr)] 2xl:grid-cols-[minmax(0,27rem)_minmax(0,1fr)]">
-          <div className="space-y-3">
-            {list.map((p) => (
-              <ProjectCard key={p.id} p={p} now={now} active={p.id === current.id} onSelect={() => select(p.id)} />
-            ))}
-          </div>
-          <div ref={detailRef} className="scroll-mt-4">
-            <ProjectDetail
-              key={current.id}
-              p={current}
-              now={now}
-              onOpenTask={(id) => onOpen({ kind: "task", id })}
-              onAddTask={() => setAddingTaskFor(current.id)}
-              onEdit={() => setEditingProject(current)}
-            />
-          </div>
+        <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 desk:grid-cols-3">
+          {list.map((p) => (
+            <ProjectCard key={p.id} p={p} now={now} onSelect={() => select(p.id)} />
+          ))}
         </div>
+      )}
+      </>
       )}
 
       {notice && (
@@ -1569,9 +1781,8 @@ export function ProjectsView({
           onClose={() => setCreating(false)}
           onSaved={(id) => {
             setCreating(false);
-            clearFilters(); // so the new project is visible
-            setSelected(id);
-            setMode("cards");
+            clearFilters(); // so the list shows it after Back to Projects
+            select(id);
           }}
         />
       )}

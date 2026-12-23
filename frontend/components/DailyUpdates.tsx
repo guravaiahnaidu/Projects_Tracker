@@ -666,7 +666,7 @@ export default function DailyUpdates({ initialSelected }: { initialSelected?: st
             <svg viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4" aria-hidden>
               <path d="M10 3.75a.75.75 0 0 1 .75.75v4.75h4.75a.75.75 0 0 1 0 1.5h-4.75v4.75a.75.75 0 0 1-1.5 0v-4.75H4.5a.75.75 0 0 1 0-1.5h4.75V4.5a.75.75 0 0 1 .75-.75Z" />
             </svg>
-            Add Summary
+            Add Status
           </button>
         </div>
       </header>
@@ -682,7 +682,7 @@ export default function DailyUpdates({ initialSelected }: { initialSelected?: st
           </span>
           <h3 className="mt-5 text-lg font-bold">Track your daily work</h3>
           <p className="mt-2 max-w-md text-[15px] text-muted">
-            Click “Add Summary” to select a project, choose the work date, and record your progress.
+            Click “Add Status” to select a project, choose the work date, and record your progress.
           </p>
         </div>
       ) : (
