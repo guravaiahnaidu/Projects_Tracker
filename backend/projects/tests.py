@@ -677,36 +677,6 @@ class ArchivedProjectTests(ApiTestCase):
         self.assertEqual(Project.all_objects.get(pk=old.pk).tasks.count(), 1)
 
 
-class ReplaceProjectListingCommandTests(ApiTestCase):
-    def run_command(self, *args):
-        from io import StringIO
-
-        from django.core.management import call_command
-
-        call_command("replace_project_listing", *args, stdout=StringIO())
-
-    def test_replaces_listing_keeps_renames_and_is_idempotent(self):
-        from projects.management.commands.replace_project_listing import PROJECTS
-
-        royal = self.project(name="Royal - HRMS")
-        kept = self.project(name="Eskoolia")
-        gone = self.project(name="Asset Management")
-        duplicate = self.project(name="Eskoolia", lead=kept.lead)
-
-        self.run_command("--dry-run")
-        self.assertEqual(Project.objects.count(), 4)
-
-        self.run_command()
-        self.assertEqual(sorted(Project.objects.values_list("name", flat=True)), sorted(PROJECTS))
-        self.assertEqual(Project.objects.get(pk=royal.pk).name, "Royal HRMS")  # same id, history kept
-        self.assertTrue(Project.objects.filter(pk=kept.pk).exists())
-        self.assertTrue(Project.all_objects.get(pk=gone.pk).archived)
-        self.assertTrue(Project.all_objects.get(pk=duplicate.pk).archived)
-
-        self.run_command()  # second run changes nothing
-        self.assertEqual(Project.objects.count(), 22)
-        self.assertEqual(Project.all_objects.count(), 24)
-
 
 class ProjectCategoryTests(ApiTestCase):
     """Live and upcoming projects are listed separately; upcoming ones stay out of the dashboard figures."""
@@ -751,34 +721,54 @@ class ProjectCategoryTests(ApiTestCase):
         self.assertEqual(self.post("/projects/", {"name": "Default"}).data["category"], "live")
 
 
-class AddUpcomingProjectsCommandTests(ApiTestCase):
+class SyncProjectCategoriesCommandTests(ApiTestCase):
+    """The production fix: report, dry run, backup, apply; reuses records, keeps their data, safe to re-run."""
+
     def run_command(self, *args):
+        import tempfile
         from io import StringIO
 
         from django.core.management import call_command
 
-        call_command("add_upcoming_projects", *args, stdout=StringIO())
+        out = StringIO()
+        self.backup_dir = getattr(self, "backup_dir", None) or tempfile.mkdtemp()
+        call_command("sync_project_categories", *args, "--backup-dir", self.backup_dir, stdout=out)
+        return out.getvalue()
 
-    def test_reuses_archived_records_without_duplicates_and_is_idempotent(self):
-        from projects.management.commands.add_upcoming_projects import UPCOMING
+    def test_dry_run_then_apply_reuses_records_keeps_their_data_and_is_idempotent(self):
+        import os
 
-        old = self.project(name="Sria Website (Company Website)", phase="On Hold")
-        Project.all_objects.filter(pk=old.pk).update(archived=True)
-        cased = self.project(name="Ticketing tool")
-        Project.all_objects.filter(pk=cased.pk).update(archived=True)
-        live = self.project(name="Kept Live")
+        from projects.management.commands.sync_project_categories import LIVE, UPCOMING
 
-        self.run_command("--dry-run")
-        self.assertEqual(Project.objects.filter(category="upcoming").count(), 0)
+        royal = self.project(name="Royal - HRMS", phase="Development In Progress", progress=58)  # live, older spelling
+        auto = self.project(name="Auto Extraction", phase="Deployed", progress=80)  # upcoming, status kept
+        asset = self.project(name="Asset Management")
+        ProjectMember.objects.create(project=asset, member=self.member(name="Helper"))
+        old = self.project(name="Sria Website (Company Website)")
+        Project.all_objects.filter(pk=old.pk).update(archived=True)  # archived record is reused, not duplicated
+        extra = self.project(name="Odoo Automation")  # on neither list: archived, never deleted
+        before = Project.all_objects.count()
 
-        self.run_command()
-        upcoming = Project.objects.filter(category="upcoming")
-        self.assertEqual(sorted(upcoming.values_list("name", flat=True)), sorted(UPCOMING))
-        self.assertEqual(Project.objects.get(pk=old.pk).name, "Sria Website")  # same record, renamed
-        self.assertEqual(Project.objects.get(pk=old.pk).phase, "Planning")
-        self.assertEqual(Project.objects.get(pk=cased.pk).name, "Ticketing Tool")
-        self.assertEqual(Project.objects.get(pk=live.pk).category, "live")
+        report = self.run_command()
+        self.assertIn("Dry run: nothing was saved.", report)
+        self.assertIn("After: live 22, upcoming 26, total 48", report)
+        self.assertEqual(Project.objects.filter(category="upcoming").count(), 0)  # nothing saved
+        self.assertEqual(os.listdir(self.backup_dir), [])
 
-        self.run_command()
-        self.assertEqual(Project.objects.filter(category="upcoming").count(), 26)
-        self.assertEqual(Project.all_objects.count(), 27)  # 24 new + 2 reused + 1 live
+        self.run_command("--apply")
+        self.assertEqual(len(os.listdir(self.backup_dir)), 1)  # JSON backup written first
+        self.assertEqual(sorted(Project.objects.filter(category="live").values_list("name", flat=True)), sorted(LIVE))
+        self.assertEqual(sorted(Project.objects.filter(category="upcoming").values_list("name", flat=True)), sorted(UPCOMING))
+        royal.refresh_from_db()
+        auto.refresh_from_db()
+        self.assertEqual((royal.name, royal.category, royal.phase, royal.progress), ("Royal HRMS", "live", "Development In Progress", 58))
+        self.assertEqual((auto.category, auto.phase, auto.progress), ("upcoming", "Deployed", 80))
+        self.assertEqual(Project.objects.get(pk=old.pk).name, "Sria Website")
+        self.assertEqual(Project.objects.get(pk=asset.pk).memberships.count(), 2)
+        self.assertTrue(Project.all_objects.get(pk=extra.pk).archived)
+        self.assertEqual(Project.all_objects.count(), before + 48 - 4)  # only the 44 missing names were created
+
+        again = self.run_command("--apply")
+        self.assertIn("Nothing to change", again)
+        self.assertEqual(Project.all_objects.count(), before + 44)
+        self.assertEqual(len(os.listdir(self.backup_dir)), 1)  # no changes, no new backup
