@@ -22,6 +22,8 @@
   --orange-strong: #b4530a;
   --amber-strong: #9a6a00;
   --slate: #5a6f80;
+  --indigo: #4f46e5;
+  --teal: #0b7d78;
 }
 
 .dark {
@@ -43,6 +45,8 @@
   --orange-strong: #f7a865;
   --amber-strong: #f7c14d;
   --slate: #9fb2c2;
+  --indigo: #9b9cf7;
+  --teal: #4fc9c2;
 }
 
 @theme inline {
@@ -64,6 +68,8 @@
   --color-st-orange-strong: var(--orange-strong);
   --color-st-amber-strong: var(--amber-strong);
   --color-st-slate: var(--slate);
+  --color-st-indigo: var(--indigo);
+  --color-st-teal: var(--teal);
   --breakpoint-desk: 73.75rem; /* 1180px: wide enough for one-row toolbars at 125–150% zoom */
   --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { useDeferredValue, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { decisions, projectById, projects, projectStatus, tasks, team } from "@/lib/data";
+import { decisions, projectById, projects, projectStatus, tasks, team, updateProjectName } from "@/lib/data";
 import { useDailyUpdates, type DailyUpdate } from "@/lib/dailyUpdates";
 import { useDecisionHistory } from "@/lib/decisions";
 import { loadMoreDailyUpdates, loadMoreDecisionRecords, useStore } from "@/lib/store";
@@ -112,7 +112,7 @@ function useResults(query: string): Result[] {
       push({ key: `m-${m.name}`, category: "Team", label: m.name, sub: `${m.title} · ${m.role}`, target: { kind: "person", name: m.name } });
 
   for (const u of updates) {
-    const project = projectById(u.projectId).name;
+    const project = updateProjectName(u);
     const text = [...u.completed, ...u.inProgress, ...u.nextSteps, ...u.blockers, u.notes ?? ""];
     if (has(project, u.employeeName, ...text)) {
       const hit = text.find((s) => s.toLowerCase().includes(q)) ?? u.completed[0] ?? "";

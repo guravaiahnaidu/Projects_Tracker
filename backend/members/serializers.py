@@ -1,10 +1,12 @@
 import re
 
+from django.db.models import Prefetch
 from rest_framework import serializers
 
-from projects.models import DEFAULT_ROLE, Project
+from projects.models import DEFAULT_ROLE, Project, ProjectMember
 from projects.rules import today as today_fn
 from tasks import rules as task_rules
+from tasks.models import Task
 
 from .models import MAX_LOAD, EmploymentType, Member, Status
 
@@ -21,7 +23,7 @@ def _clean(value: str) -> str:
 
 
 class MembershipInputSerializer(serializers.Serializer):
-    project_id = serializers.PrimaryKeyRelatedField(queryset=Project.objects.all(), source="project")
+    project_id = serializers.PrimaryKeyRelatedField(queryset=Project.objects.filter(category="live"), source="project")  # upcoming teams are set on the project
     role = serializers.CharField(required=False, allow_blank=True, default=DEFAULT_ROLE)
 
     def validate_role(self, value):
@@ -164,4 +166,8 @@ def member_payload(member: Member, on=None) -> dict:
 
 
 def with_stats(queryset):
-    return queryset.prefetch_related("tasks__project", "memberships__project")
+    # Archived projects are left out of a person's project list and open work.
+    return queryset.prefetch_related(
+        Prefetch("tasks", queryset=Task.objects.filter(project__archived=False).select_related("project")),
+        Prefetch("memberships", queryset=ProjectMember.objects.filter(project__archived=False).select_related("project")),
+    )

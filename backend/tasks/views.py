@@ -37,7 +37,7 @@ def list_tasks_response(queryset, params):
 
 class TaskListView(APIView):
     def get(self, request):
-        return list_tasks_response(Task.objects.all(), request.query_params)
+        return list_tasks_response(Task.objects.filter(project__archived=False), request.query_params)
 
     @transaction.atomic
     def post(self, request):

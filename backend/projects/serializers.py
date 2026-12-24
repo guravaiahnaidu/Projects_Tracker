@@ -14,11 +14,12 @@ from members.models import Member
 from tasks import rules as task_rules
 
 from . import rules
-from .models import DEFAULT_DEPARTMENT, DEFAULT_ROLE, DecisionRecord, Outcome, Phase, Priority, Project
+from .models import DEFAULT_DEPARTMENT, DEFAULT_ROLE, Category, DecisionRecord, Outcome, Phase, Priority, Project
 
 DEADLINE_MESSAGE = "The deadline must be after the start date."
 PHASE_MESSAGE = "Status must be one of: " + ", ".join(Phase.values) + "."
 PRIORITY_MESSAGE = "Priority must be one of: " + ", ".join(Priority.values) + "."
+CATEGORY_MESSAGE = "Category must be live or upcoming."
 
 
 def _clean(value: str) -> str:
@@ -71,12 +72,15 @@ class ProjectCreateSerializer(AccessFields):
     )
     start_date = serializers.DateField(required=False, allow_null=True, default=None)
     end_date = serializers.DateField(required=False, allow_null=True, default=None)
-    # Omitted phase: derived from the start date (Not Started / In Progress; Planning when there is none).
+    # Omitted phase: derived from the start date (Development In Progress once started; Planning before that or without one).
     phase = serializers.ChoiceField(
         choices=Phase.choices, required=False, error_messages={"invalid_choice": PHASE_MESSAGE}
     )
     priority = serializers.ChoiceField(
         choices=Priority.choices, required=False, default=Priority.MEDIUM, error_messages={"invalid_choice": PRIORITY_MESSAGE}
+    )
+    category = serializers.ChoiceField(
+        choices=Category.choices, required=False, default=Category.LIVE, error_messages={"invalid_choice": CATEGORY_MESSAGE}
     )
     description = serializers.CharField(
         required=False, allow_blank=True, default="", max_length=PROJECT_DESCRIPTION_MAX
@@ -114,6 +118,8 @@ class ProjectUpdateSerializer(AccessFields):
         choices=Priority.choices, required=False, error_messages={"invalid_choice": PRIORITY_MESSAGE}
     )
     lead_id = serializers.PrimaryKeyRelatedField(queryset=Member.objects.all(), source="lead", required=False, allow_null=True)
+    # Move to Live Projects sends {"category": "live"}; the project keeps everything else.
+    category = serializers.ChoiceField(choices=Category.choices, required=False, error_messages={"invalid_choice": CATEGORY_MESSAGE})
     start_date = serializers.DateField(required=False, allow_null=True)
     end_date = serializers.DateField(required=False, allow_null=True)
     progress = serializers.IntegerField(
@@ -234,6 +240,7 @@ def project_payload(project: Project, on=None, detail: bool = False) -> dict:
         "lead_name": project.lead.name if project.lead else "",
         "phase": project.phase,
         "priority": project.priority,
+        "category": project.category,
         "description": project.description,
         "start_date": project.start_date.isoformat() if project.start_date else None,
         "end_date": project.end_date.isoformat() if project.end_date else None,

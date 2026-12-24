@@ -6,14 +6,12 @@ from members.models import Member
 
 class Phase(models.TextChoices):
     PLANNING = "Planning", "Planning"
-    NOT_STARTED = "Not Started", "Not Started"
-    IN_PROGRESS = "In Progress", "In Progress"
-    UNDER_TESTING = "Under Testing", "Under Testing"
-    AT_RISK = "At Risk", "At Risk"
+    DEVELOPMENT = "Development In Progress", "Development In Progress"
+    TESTING = "Testing In Progress", "Testing In Progress"
+    UAT = "UAT In Progress", "UAT In Progress"
+    READY_FOR_DEPLOYMENT = "Ready For Deployment", "Ready For Deployment"
+    DEPLOYED = "Deployed", "Deployed"
     ON_HOLD = "On Hold", "On Hold"
-    NO_UPDATES = "No Updates", "No Updates"
-    COMPLETED = "Completed", "Completed"
-    CANCELLED = "Cancelled", "Cancelled"
 
 
 class Priority(models.TextChoices):
@@ -23,9 +21,23 @@ class Priority(models.TextChoices):
     CRITICAL = "Critical", "Critical"
 
 
+class Category(models.TextChoices):
+    """Live projects are being worked on; upcoming ones are planned and kept out of the live dashboard."""
+
+    LIVE = "live", "Live"
+    UPCOMING = "upcoming", "Upcoming"
+
+
 LEAD_ROLE = "Project Lead"
 DEFAULT_ROLE = "Team Member"
 DEFAULT_DEPARTMENT = "General"
+
+
+class ActiveProjectManager(models.Manager):
+    """Projects still in the active listing. Archived projects are hidden from every list, count and dropdown."""
+
+    def get_queryset(self):
+        return super().get_queryset().filter(archived=False)
 
 
 class Project(models.Model):
@@ -33,8 +45,9 @@ class Project(models.Model):
     department = models.CharField(max_length=120, default=DEFAULT_DEPARTMENT)
     client = models.CharField(max_length=120, blank=True, default="")  # "" = internal / no client
     lead = models.ForeignKey(Member, null=True, blank=True, on_delete=models.PROTECT, related_name="led_projects")
-    phase = models.CharField(max_length=20, choices=Phase.choices, default=Phase.IN_PROGRESS)
+    phase = models.CharField(max_length=30, choices=Phase.choices, default=Phase.DEVELOPMENT)
     priority = models.CharField(max_length=10, choices=Priority.choices, default=Priority.MEDIUM)
+    category = models.CharField(max_length=10, choices=Category.choices, default=Category.LIVE, db_index=True)
     description = models.TextField(blank=True, default="")
     start_date = models.DateField(null=True, blank=True)  # optional
     end_date = models.DateField(null=True, blank=True)  # optional (the deadline)
@@ -46,11 +59,17 @@ class Project(models.Model):
     access_url = models.URLField(max_length=500, blank=True, default="")
     access_username_enc = models.TextField(blank=True, default="")
     access_password_enc = models.TextField(blank=True, default="")
+    # Archived projects keep their history (tasks, members, daily summaries, activity) but leave the active listing.
+    archived = models.BooleanField(default=False, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    objects = ActiveProjectManager()  # active projects only
+    all_objects = models.Manager()  # includes archived; related lookups (e.g. update.project) use the base manager
+
     class Meta:
         ordering = ["id"]
+        base_manager_name = "all_objects"
         # Granted explicitly (user or group); see accounts.permissions.can_manage_project_access.
         permissions = [("view_project_access", "Can view and change project login details")]
         constraints = [

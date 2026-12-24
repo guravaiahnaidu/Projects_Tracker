@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { projectById, projects } from "@/lib/data";
+import { projects, upcomingProjects, updateProjectName } from "@/lib/data";
 import { errorMessage, getSessionUser } from "@/lib/api";
 import {
   addFeedback,
@@ -19,7 +19,7 @@ import {
   type OverallStatus,
   type ReviewStatus,
 } from "@/lib/dailyUpdates";
-import { loadMoreDailyUpdates, useStore } from "@/lib/store";
+import { loadMoreDailyUpdates, setProjectCategory, useStore } from "@/lib/store";
 import LoadMoreFooter from "./LoadMoreFooter";
 import { useNow } from "./hooks";
 import { control } from "./TasksView";
@@ -311,7 +311,7 @@ function UpdatePanel({
   const submitting = useRef(false); // blocks double submits from repeated clicks
   const closeRef = useRef<HTMLButtonElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
-  const project = projectById(update.projectId);
+  const projectName = updateProjectName(update);
   // Only managers and admins sign in; the server refuses anyone else as well.
   const session = getSessionUser();
   const canManageFeedback = !!session && (session.is_staff || session.is_superuser);
@@ -367,7 +367,7 @@ function UpdatePanel({
               )}
             </div>
             <p className="mt-0.5 text-sm text-muted">
-              <span className="font-semibold text-ink">{project.name}</span> · {update.employeeName} ·{" "}
+              <span className="font-semibold text-ink">{projectName}</span> · {update.employeeName} ·{" "}
               {update.fromTasks ? `logged from tasks ${time(update.sharedAt)}` : `shared ${time(update.sharedAt)}`}
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -523,10 +523,14 @@ type ReviewFilter = "all" | ReviewStatus;
 export default function DailyUpdates({ initialSelected }: { initialSelected?: string }) {
   const now = useNow();
   const updates = useDailyUpdates(); // newest first, as served; loaded a page at a time
-  const { updatesFeed: feed, newUpdates } = useStore();
+  // Shows one category's summaries (Live or Upcoming), the same choice as on the Projects tab.
+  const { updatesFeed: feed, newUpdates, projectCategory: category } = useStore();
+  const categoryProjects = category === "live" ? projects : upcomingProjects;
   const [query, setQuery] = useState("");
   const [date, setDate] = useState("");
-  const [project, setProject] = useState("all");
+  const [projectChoice, setProject] = useState("all");
+  // A project filter from the other category falls back to all projects.
+  const project = projectChoice !== "all" && categoryProjects.some((p) => p.id === projectChoice) ? projectChoice : "all";
   const [review, setReview] = useState<ReviewFilter>("all");
   const [selected, setSelected] = useState<string | null>(initialSelected ?? null);
   const [adding, setAdding] = useState(false); // the Employee Work Update form is open
@@ -615,7 +619,7 @@ export default function DailyUpdates({ initialSelected }: { initialSelected?: st
       (project === "all" || u.projectId === project) &&
       (review === "all" || u.reviewStatus === review) &&
       (!q ||
-        [projectById(u.projectId).name, u.employeeName, ...u.completed, ...u.inProgress, ...u.nextSteps, ...u.blockers, u.notes ?? ""]
+        [updateProjectName(u), u.employeeName, ...u.completed, ...u.inProgress, ...u.nextSteps, ...u.blockers, u.notes ?? ""]
           .join(" ")
           .toLowerCase()
           .includes(q)),
@@ -649,6 +653,25 @@ export default function DailyUpdates({ initialSelected }: { initialSelected?: st
             )}
           </h2>
           <p className="mt-0.5 text-sm text-muted">Record project work and review manager feedback.</p>
+          <div role="tablist" aria-label="Project category" className="mt-3 inline-flex gap-1 rounded-lg border border-line bg-surface p-0.5">
+            {([
+              ["live", "Live Projects"],
+              ["upcoming", "Upcoming Projects"],
+            ] as const).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                role="tab"
+                aria-selected={category === value}
+                onClick={() => setProjectCategory(value)}
+                className={`h-8 rounded-md px-3 text-sm font-semibold transition-colors ${
+                  category === value ? "bg-header text-white dark:bg-accent dark:text-header" : "text-muted hover:bg-track/60 hover:text-ink"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {deletedNotice && (
             <p role="status" className="mt-1 text-sm font-medium text-st-green">
               ✓ Daily update deleted
@@ -719,7 +742,7 @@ export default function DailyUpdates({ initialSelected }: { initialSelected?: st
             </div>
             <select value={project} onChange={(e) => setProject(e.target.value)} aria-label="Project" className={`${control} w-48`}>
               <option value="all">All projects</option>
-              {projects.map((p) => (
+              {categoryProjects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
                 </option>
@@ -758,7 +781,7 @@ export default function DailyUpdates({ initialSelected }: { initialSelected?: st
                         )}
                       </span>
                       <span className="min-w-0">
-                        <span className="block text-[15px] font-semibold">{projectById(u.projectId).name}</span>
+                        <span className="block text-[15px] font-semibold">{updateProjectName(u)}</span>
                         <span className="block truncate text-[13px] text-muted">{preview(u)}</span>
                       </span>
                       <span className="hidden lg:block">
@@ -840,7 +863,7 @@ export default function DailyUpdates({ initialSelected }: { initialSelected?: st
           title="Delete this daily update?"
           message={
             <>
-              {current.employeeName}&apos;s update for <span className="font-semibold">{projectById(current.projectId).name}</span> on{" "}
+              {current.employeeName}&apos;s update for <span className="font-semibold">{updateProjectName(current)}</span> on{" "}
               {longDay(current.date)} will be removed
               {current.feedback.length ? `, along with ${current.feedback.length} feedback entr${current.feedback.length === 1 ? "y" : "ies"}` : ""}. This
               cannot be undone.

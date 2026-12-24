@@ -42,14 +42,14 @@ class ProjectAudit(AuditCase):
             res = self.post(L, self.body())
             self.expect(res, 201)
             p = Project.objects.get(pk=res.data["id"])
-            self.assertEqual((p.phase, p.progress, p.department), ("In Progress", 0, "General"))
+            self.assertEqual((p.phase, p.progress, p.department), ("Development In Progress", 0, "General"))
             self.assertTrue(ProjectMember.objects.filter(project=p, member=self.lead, role="Project Lead").exists(), "lead membership missing")
             self.assertTrue(ActivityLog.objects.filter(project=p, action="project.created").exists())
             self.assertEqual(self.get(f"/projects/{p.id}/").data["name"], "Fresh")
             return 201
 
         self.probe("POST", L, "valid", "creates, lead membership, activity, persisted", create)
-        self.probe("POST", L, "valid", "future start -> Not Started", lambda: self.assertEqual(self.post(L, self.body(name="Later", start_date=day(3).isoformat())).data["phase"], "Not Started") or 201)
+        self.probe("POST", L, "valid", "future start -> Planning", lambda: self.assertEqual(self.post(L, self.body(name="Later", start_date=day(3).isoformat())).data["phase"], "Planning") or 201)
         self.bad("POST", L, L, {k: v for k, v in self.body().items() if k != "name"}, name="missing name")
         for field in ("lead_id", "start_date", "end_date"):  # optional
             self.probe("POST", L, "valid", f"missing {field} -> 201", lambda field=field: self.expect(self.post(L, {k: v for k, v in self.body(name=f"No {field}").items() if k != field}), 201))
@@ -70,10 +70,10 @@ class ProjectAudit(AuditCase):
         self.probe("GET", D, "invalid-input", "huge numeric id -> 404", lambda: self.envelope(self.get("/projects/" + "9" * 30 + "/"), 404))
 
         def patch_ok():
-            res = self.patch(D1, {"name": "Renamed", "department": "Fin", "description": "d", "phase": "At Risk", "lead_id": self.other.id, "start_date": day(-60).isoformat(), "end_date": day(20).isoformat(), "progress": 33, "decision": "Approve X"})
+            res = self.patch(D1, {"name": "Renamed", "department": "Fin", "description": "d", "phase": "UAT In Progress", "lead_id": self.other.id, "start_date": day(-60).isoformat(), "end_date": day(20).isoformat(), "progress": 33, "decision": "Approve X"})
             self.expect(res, 200)
             a.refresh_from_db()
-            self.assertEqual((a.name, a.department, a.phase, a.lead_id, a.progress, a.decision), ("Renamed", "Fin", "At Risk", self.other.id, 33, "Approve X"), "not persisted")
+            self.assertEqual((a.name, a.department, a.phase, a.lead_id, a.progress, a.decision), ("Renamed", "Fin", "UAT In Progress", self.other.id, 33, "Approve X"), "not persisted")
             self.assertEqual(ProjectMember.objects.get(project=a, member=self.other).role, "Project Lead")
             self.assertEqual(ProjectMember.objects.get(project=a, member=self.lead).role, "Team Member", "old lead not demoted")
             kinds = set(ActivityLog.objects.filter(project=a).values_list("action", flat=True))

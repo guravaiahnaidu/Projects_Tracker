@@ -155,11 +155,11 @@ class MidnightBoundaryTests(ApiTestCase):
         with frozen(BEFORE_MIDNIGHT):
             res = self.post("/projects/", {"name": "Starts tomorrow", "client": "Acme", "lead_id": self.lead.id,
                                            "start_date": "2026-06-02", "end_date": "2026-07-02"})
-        self.assertEqual(res.data["phase"], "Not Started")
+        self.assertEqual(res.data["phase"], "Planning")
         with frozen(AFTER_MIDNIGHT):
             res = self.post("/projects/", {"name": "Starts today", "client": "Acme", "lead_id": self.lead.id,
                                            "start_date": "2026-06-02", "end_date": "2026-07-02"})
-        self.assertEqual(res.data["phase"], "In Progress")
+        self.assertEqual(res.data["phase"], "Development In Progress")
 
     def test_workload_and_weekly_brief_use_the_same_date(self):
         self.make_task("late soon", JUNE_1)

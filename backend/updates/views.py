@@ -1,6 +1,7 @@
 from datetime import date
 
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -10,6 +11,7 @@ from activity.services import log
 from common.exceptions import Conflict
 from common.limits import LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT
 from common.params import OFFSET_MAX, parse_id, parse_int
+from projects.models import Category
 from tasks.models import Task
 
 from .models import DailyUpdate, Feedback, ReviewStatus
@@ -55,7 +57,15 @@ def _parse_day(params, name):
 class DailyUpdateListView(APIView):
     def get(self, request):
         params = request.query_params
-        qs = _queryset()
+        # ?category=live | upcoming: only summaries on active projects of that category (the Overview shows live
+        # work only). Default all: every summary, including those on archived projects (history).
+        category = params.get("category", "all")
+        scope = Q()
+        if category != "all":
+            if category not in Category.values:
+                raise ValidationError({"category": "category must be all, live or upcoming."})
+            scope = Q(project__category=category, project__archived=False)
+        qs = _queryset().filter(scope)
         if project := params.get("project"):
             qs = qs.filter(project_id=parse_id(project, "project"))
         if employee := params.get("employee"):
@@ -82,7 +92,7 @@ class DailyUpdateListView(APIView):
             ]
             total = len(matches)
             rows = matches[offset : offset + limit]
-        new_count = DailyUpdate.objects.filter(review_status=ReviewStatus.NEW).count()
+        new_count = DailyUpdate.objects.filter(scope, review_status=ReviewStatus.NEW).count()  # same category as the list
         return Response({"results": rows, "count": total, "limit": limit, "offset": offset, "new_count": new_count})
 
     @transaction.atomic

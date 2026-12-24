@@ -12,14 +12,17 @@ import {
   tasks,
   team,
   timeUsed,
+  upcomingProjects,
   type Project,
+  type ProjectCategory,
   type ProjectPhase,
   type ProjectPriority,
   type ProjectStatus,
   agoLabel,
 } from "@/lib/data";
 import { api, ApiError, errorMessage, getSessionUser, type ProjectPatch } from "@/lib/api";
-import { applyProject, loadMoreProjectHistory, loadProjectHistory, memberId, mutate, nowMs, numericId, SCOPES, useStore, type Scope } from "@/lib/store";
+import { applyProject, loadMoreProjectHistory, loadProjectHistory, memberId, mutate, nowMs, numericId, SCOPES, setProjectCategory, useStore, type Scope } from "@/lib/store";
+import { phaseSummary } from "@/lib/phaseSummary";
 import { addDaysIso, isoToLocalDate, minutesBetween } from "@/lib/serverClock";
 import { Combobox, DateField } from "./FormControls";
 import { useNow, useToday } from "./hooks";
@@ -27,9 +30,19 @@ import type { OpenRef } from "./Overview";
 import { addDays, control, dueText, NewTaskForm, taskGroup } from "./TasksView";
 import { barColor, ConfirmDialog, Modal, ProgressBar, Spinner, StatusBadge } from "./ui";
 
+const UPCOMING_PILL = "inline-block rounded-full border border-st-blue/50 bg-st-blue/8 px-2.5 text-[13px] font-semibold leading-6 text-st-blue";
+
 /* ---------- Helpers ---------- */
 
-const PHASES: ProjectPhase[] = ["Planning", "Not Started", "In Progress", "Under Testing", "At Risk", "On Hold", "No Updates", "Completed", "Cancelled"];
+const PHASES: ProjectPhase[] = [
+  "Planning",
+  "Development In Progress",
+  "Testing In Progress",
+  "UAT In Progress",
+  "Ready For Deployment",
+  "Deployed",
+  "On Hold",
+];
 
 const PRIORITY_TONE: Record<ProjectPriority, string> = {
   Low: "border-line text-muted",
@@ -47,38 +60,46 @@ function PriorityPill({ priority }: { priority: ProjectPriority }) {
 }
 
 // Status cards above the list (same look as the Tasks & Deadlines cards); clicking one shows only those projects.
-const PHASE_CARDS: { value: ProjectPhase | "all"; label: string; sub: string; bar: string; text: string }[] = [
-  { value: "all", label: "All projects", sub: "Every status", bar: "bg-st-slate", text: "text-ink" },
-  { value: "In Progress", label: "In Progress", sub: "Work under way", bar: "bg-st-blue", text: "text-st-blue" },
-  { value: "Under Testing", label: "Under Testing", sub: "Being tested", bar: "bg-st-purple", text: "text-st-purple" },
-  { value: "On Hold", label: "On Hold", sub: "Paused for now", bar: "bg-st-amber", text: "text-st-amber-strong" },
-  { value: "No Updates", label: "No Updates", sub: "Waiting on news", bar: "bg-st-red", text: "text-st-red-strong" },
-  { value: "Completed", label: "Completed", sub: "Delivered", bar: "bg-st-green", text: "text-st-green" },
-];
+// Only the look of each status lives here. Which cards appear, their order and their counts come from the loaded
+// project records (see phaseSummary); a status the server adds later still gets a card, in the neutral look.
+type CardLook = { label: string; sub: string; bar: string; text: string };
+const PHASE_LOOK: Partial<Record<string, Omit<CardLook, "label">>> = {
+  Planning: { sub: "Scoping the work", bar: "bg-st-orange", text: "text-st-orange-strong" },
+  "Development In Progress": { sub: "Being built", bar: "bg-st-blue", text: "text-st-blue" },
+  "Testing In Progress": { sub: "Being tested", bar: "bg-st-purple", text: "text-st-purple" },
+  "UAT In Progress": { sub: "User acceptance testing", bar: "bg-st-indigo", text: "text-st-indigo" },
+  "Ready For Deployment": { sub: "Waiting to go live", bar: "bg-st-teal", text: "text-st-teal" },
+  Deployed: { sub: "Live", bar: "bg-st-green", text: "text-st-green" },
+  "On Hold": { sub: "Paused for now", bar: "bg-st-amber", text: "text-st-amber-strong" },
+};
+const phaseLook = (phase: string): CardLook => ({ label: phase, ...(PHASE_LOOK[phase] ?? { sub: "", bar: "bg-st-slate", text: "text-ink" }) });
 
 function PhaseCard({
   card,
   count,
   active,
+  total = false,
   onClick,
 }: {
-  card: (typeof PHASE_CARDS)[number];
+  card: CardLook;
   count: number;
   active: boolean;
+  total?: boolean; // the All Projects card, set apart from the status cards
   onClick: () => void;
 }) {
   return (
     <button
       onClick={onClick}
       aria-pressed={active}
-      className={`flex flex-col overflow-hidden rounded-xl border bg-surface text-left shadow-sm card-hover ${
-        active ? "border-ink ring-2 ring-ink/15" : "border-line"
-      }`}
+      // Grows to share its row with the others, so hidden statuses never leave gaps.
+      className={`flex min-w-[9.5rem] flex-1 basis-40 flex-col overflow-hidden rounded-xl border text-left shadow-sm card-hover ${
+        total ? "bg-track/40" : "bg-surface"
+      } ${active ? "border-ink ring-2 ring-ink/15" : "border-line"}`}
     >
       <div className={`h-1 ${card.bar}`} />
       <div className="w-full px-3.5 pb-3.5 pt-3.5 xl:px-4">
         <div className={`text-[1.75rem] font-bold leading-none ${card.text}`}>{count}</div>
-        <div className="mt-1.5 truncate text-[15px] font-semibold">{card.label}</div>
+        <div className="mt-1.5 line-clamp-2 text-[15px] font-semibold leading-snug">{card.label}</div>
         <div className="truncate text-[13px] text-muted">{card.sub}</div>
       </div>
     </button>
@@ -95,6 +116,10 @@ const STATUS_FILTERS: { value: ProjectStatus | "all"; label: string }[] = [
 ];
 
 type Sort = "worked" | "attention" | "deadline" | "progress" | "name";
+
+/** One category's search and filters (Live and Upcoming keep their own). */
+type ListView = { filter: ProjectStatus | "all"; phase: ProjectPhase | "all"; query: string };
+const EMPTY_VIEW: ListView = { filter: "all", phase: "all", query: "" };
 
 const SORTS: { value: Sort; label: string }[] = [
   { value: "worked", label: "Most worked today" },
@@ -164,15 +189,13 @@ export function healthPoints(p: Project): string[] {
   ];
   if (overdue) points.push(`${plural(overdue, "task")} overdue`);
   if (blocked) points.push(`${plural(blocked, "task")} blocked`);
-  if (p.phase === "At Risk") points.push("Marked at risk by the project lead");
   if (p.phase === "On Hold") points.push("Put on hold by the project lead");
   if (p.phase === "Planning") points.push("Still in planning");
-  if (p.phase === "Cancelled") points.push("Cancelled");
   return points;
 }
 
 function timeLeft(p: Project) {
-  if (p.phase === "Completed" || p.phase === "Cancelled") return p.phase;
+  if (p.phase === "Deployed") return p.phase;
   const d = p.endOffset;
   if (d === null) return "No deadline";
   if (d < 0) return `${plural(-d, "day")} past deadline`;
@@ -217,6 +240,9 @@ function ProjectCard({
         <StatusBadge status={status} />
       </div>
       <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-sm text-muted">
+        {p.category === "upcoming" && (
+          <span className="inline-block rounded-full border border-st-blue/50 bg-st-blue/8 px-2 text-[12px] font-semibold leading-5 text-st-blue">Upcoming</span>
+        )}
         <span className="inline-block rounded-full border border-line px-2 text-[12px] font-semibold leading-5 text-ink">{p.phase}</span>
         {p.priority !== "Medium" && <PriorityPill priority={p.priority} />}
         <span>
@@ -312,7 +338,6 @@ function Timeline({ list, now, onSelect }: { list: Project[]; now: Date | null; 
   );
 }
 
-const NEW_PROJECT_STATUSES: ProjectPhase[] = ["Planning", "Not Started", "In Progress", "Under Testing", "On Hold", "No Updates", "Completed", "Cancelled"];
 const DESCRIPTION_MAX = 5000; // matches the backend's PROJECT_DESCRIPTION_MAX
 
 type NewProjectField = "name" | "client" | "department" | "lead" | "start" | "end" | "description" | "accessUrl" | "accessUsername" | "accessPassword";
@@ -391,11 +416,13 @@ function ProjectDialog({
   onSaved,
   onDeleted,
   onClose,
+  newCategory = "live",
 }: {
   project?: Project;
   onSaved: (id: string) => void;
   onDeleted?: () => void;
   onClose: () => void;
+  newCategory?: ProjectCategory; // a new project's category (the Projects tab's current view)
 }) {
   const editing = !!project;
   const [name, setName] = useState(project?.name ?? "");
@@ -453,9 +480,8 @@ function ProjectDialog({
     .filter((m) => m.id !== undefined && (m.status !== "inactive" || (project && m.name === project.lead)))
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((m) => ({ value: String(m.id), label: m.name, hint: m.status === "on_leave" ? "On leave" : m.title }));
-  const duplicate = projects.find((p) => p.id !== project?.id && p.name.toLowerCase() === clean(name).toLowerCase());
-  // Every status is offered when editing (At Risk is set on running projects); new projects start from the short list.
-  const statusOptions = editing ? PHASES : NEW_PROJECT_STATUSES;
+  const duplicate = [...projects, ...upcomingProjects].find((p) => p.id !== project?.id && p.name.toLowerCase() === clean(name).toLowerCase());
+  const statusOptions = PHASES;
 
   const problems: Partial<Record<NewProjectField, string>> = {
     name: !clean(name) ? "Enter a project name." : "",
@@ -569,6 +595,7 @@ function ProjectDialog({
             phase: status,
             priority,
             description: description.trim(),
+            category: newCategory,
             access_url: accessUrl.trim(),
             ...(canLogin ? { access_username: accessUsername, access_password: accessPassword } : {}),
           }),
@@ -602,7 +629,7 @@ function ProjectDialog({
 
   return (
     <Modal
-      title={editing ? "Edit Project" : "New Project"}
+      title={editing ? "Edit Project" : newCategory === "upcoming" ? "New Upcoming Project" : "New Project"}
       onClose={close}
       wide
       footer={
@@ -990,7 +1017,9 @@ function ProjectPicker({ currentId, onPick }: { currentId: string; onPick: (id: 
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
-  const all = [...projects].sort(byName);
+  // Lists the open project's own category (live or upcoming).
+  const pool = upcomingProjects.some((p) => p.id === currentId) ? upcomingProjects : projects;
+  const all = [...pool].sort(byName);
   const q = query.trim().replace(/\s+/g, " ").toLowerCase();
   const matches = q ? all.filter((p) => p.name.toLowerCase().includes(q)) : all;
 
@@ -1110,6 +1139,299 @@ function ProjectPicker({ currentId, onPick }: { currentId: string; onPick: (id: 
   );
 }
 
+/* ---------- Project access (compact, in the project header beside the badges) ---------- */
+
+type AccessField = "url" | "username" | "password";
+const ACCESS_SERVER_FIELDS: Record<string, AccessField> = { access_url: "url", access_username: "username", access_password: "password" };
+const ACCESS_LABELS: Record<AccessField, string> = { url: "URL", username: "Username", password: "Password" };
+const PASSWORD_MASK = "••••••••"; // fixed length, so the mask does not reveal the password's length
+const accessChip = "inline-flex h-[26px] min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line px-2.5 text-[13px]";
+const accessChipLabel = "shrink-0 font-semibold text-muted";
+const accessInputWrap =
+  "flex h-8 min-w-0 w-full items-center gap-1.5 rounded-lg border bg-surface px-2.5 text-[13px] focus-within:ring-2 sm:w-auto";
+const noAutofill = { autoComplete: "off", "data-lpignore": "true", "data-1p-ignore": "", "data-form-type": "other" } as const;
+
+function EyeToggle({ show, onToggle, disabled = false }: { show: boolean; onToggle: () => void; disabled?: boolean }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      disabled={disabled}
+      aria-label={show ? "Hide password" : "Show password"}
+      aria-pressed={show}
+      className="-mr-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-st-blue/40 disabled:opacity-40"
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden>
+        <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" />
+        <circle cx="12" cy="12" r="3" />
+        {show && <path d="M4 4l16 16" />}
+      </svg>
+    </button>
+  );
+}
+
+/**
+ * The selected project's URL, username and password as compact chips in the header, with an inline editor.
+ * Saved against this project only (PATCH /projects/<id>/); the server stores the username and password encrypted.
+ * The login is read from /projects/<id>/access/ only for managers given the project-login permission (the server
+ * enforces it too) and is kept in memory only while this project is open.
+ */
+function ProjectAccessBar({ p }: { p: Project }) {
+  const pid = numericId(p.id);
+  const canLogin = !!getSessionUser()?.can_manage_project_access;
+  const wantLogin = canLogin && p.hasAccessLogin;
+  const [saved, setSaved] = useState<{ username: string; password: string }>({ username: "", password: "" });
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">(wantLogin ? "loading" : "ready");
+  const [attempt, setAttempt] = useState(0);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState({ url: "", username: "", password: "" });
+  const [showPassword, setShowPassword] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [errors, setErrors] = useState<Partial<Record<AccessField, string>>>({});
+  const [formError, setFormError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    if (!wantLogin) return;
+    let live = true;
+    api
+      .getProjectAccess(pid)
+      .then((login) => {
+        if (!live) return;
+        setSaved(login);
+        setLoadState("ready");
+      })
+      .catch(() => live && setLoadState("error"));
+    return () => {
+      live = false;
+    };
+  }, [pid, wantLogin, attempt]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(""), 2500);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+
+  const loginReady = canLogin && loadState === "ready";
+  const login = loginReady && p.hasAccessLogin ? saved : { username: "", password: "" };
+  const isEmpty = !p.accessUrl && !p.hasAccessLogin;
+  const loginLocked = !canLogin || loadState !== "ready";
+  const loginNote = !canLogin ? "Restricted" : loadState === "loading" ? "Loading..." : loadState === "error" ? "Could not load" : "";
+  const restrictedTitle = "Only managers with permission to manage project logins can see or change the username and password.";
+
+  const startEdit = () => {
+    setDraft({ url: p.accessUrl, username: login.username, password: login.password });
+    setErrors({});
+    setFormError("");
+    setNotice("");
+    setShowPassword(false);
+    setEditing(true);
+  };
+
+  const cancel = () => {
+    setEditing(false);
+    setErrors({});
+    setFormError("");
+    setShowPassword(false);
+  };
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+    const found: Partial<Record<AccessField, string>> = {};
+    const urlError = urlProblem(draft.url);
+    if (urlError) found.url = urlError;
+    if (draft.username.length > ACCESS_CREDENTIAL_MAX) found.username = `Keep the username under ${ACCESS_CREDENTIAL_MAX} characters.`;
+    if (draft.password.length > ACCESS_CREDENTIAL_MAX) found.password = `Keep the password under ${ACCESS_CREDENTIAL_MAX} characters.`;
+    setErrors(found);
+    setFormError("");
+    if (Object.keys(found).length) return;
+
+    // Only what changed is sent; the login only when it was loaded and the user may change it.
+    const patch: ProjectPatch = {};
+    if (draft.url.trim() !== p.accessUrl) patch.access_url = draft.url.trim();
+    if (loginReady) {
+      if (draft.username !== login.username) patch.access_username = draft.username;
+      if (draft.password !== login.password) patch.access_password = draft.password;
+    }
+    if (!Object.keys(patch).length) return cancel();
+    setSaving(true);
+    try {
+      await mutate(() => api.updateProject(pid, patch), SCOPES.projectEdit);
+      if (loginReady) setSaved({ username: draft.username, password: draft.password });
+      cancel();
+      setNotice("Saved");
+    } catch (err) {
+      const fields: Partial<Record<AccessField, string>> = {};
+      if (err instanceof ApiError) {
+        for (const [key, messages] of Object.entries(err.fields)) {
+          const field = ACCESS_SERVER_FIELDS[key];
+          if (field && messages.length) fields[field] = messages[0];
+        }
+      }
+      setErrors(fields);
+      if (!Object.keys(fields).length) setFormError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const set = (field: AccessField) => (e: React.ChangeEvent<HTMLInputElement>) => {
+    const value = e.target.value;
+    setDraft((d) => ({ ...d, [field]: value }));
+    if (errors[field]) setErrors((x) => ({ ...x, [field]: "" }));
+  };
+  const wrapCls = (field: AccessField) =>
+    `${accessInputWrap} ${field === "url" ? "sm:w-60" : "sm:w-44"} ${errors[field] ? "border-st-red focus-within:ring-st-red/20" : "border-line focus-within:ring-st-blue/20"}`;
+  const problems = (Object.keys(ACCESS_LABELS) as AccessField[]).filter((f) => errors[f]);
+  const divider = <span className="mx-0.5 hidden h-5 w-px shrink-0 bg-line sm:block" aria-hidden />;
+  const editIcon = (
+    <svg viewBox="0 0 20 20" fill="currentColor" className="h-3.5 w-3.5" aria-hidden>
+      <path d="M13.6 2.6a2 2 0 0 1 2.8 0l1 1a2 2 0 0 1 0 2.8l-9.3 9.3a1 1 0 0 1-.46.26l-3.9 1a.75.75 0 0 1-.91-.91l1-3.9a1 1 0 0 1 .26-.46l9.5-9.1Z" />
+    </svg>
+  );
+
+  if (editing) {
+    return (
+      <>
+        {divider}
+        <form onSubmit={save} noValidate autoComplete="off" aria-label="Edit access details" className="flex w-full min-w-0 flex-wrap items-center gap-1.5 sm:w-auto">
+          <label className={wrapCls("url")}>
+            <span className={accessChipLabel}>URL</span>
+            <input
+              type="url"
+              inputMode="url"
+              {...noAutofill}
+              maxLength={500}
+              value={draft.url}
+              onChange={set("url")}
+              placeholder="https://domain.com"
+              aria-invalid={!!errors.url}
+              aria-describedby={problems.length ? "pa-errors" : undefined}
+              className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted"
+              autoFocus
+            />
+          </label>
+          <label className={wrapCls("username")} title={!canLogin ? restrictedTitle : undefined}>
+            <span className={accessChipLabel}>Username</span>
+            <input
+              type="text"
+              {...noAutofill}
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              disabled={loginLocked}
+              value={loginLocked ? "" : draft.username}
+              onChange={set("username")}
+              placeholder={loginNote || "Enter username"}
+              aria-invalid={!!errors.username}
+              aria-describedby={problems.length ? "pa-errors" : undefined}
+              className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted disabled:cursor-not-allowed"
+            />
+          </label>
+          <label className={wrapCls("password")} title={!canLogin ? restrictedTitle : undefined}>
+            <span className={accessChipLabel}>Password</span>
+            {/* A text field masked with CSS, so browsers do not offer to fill or save a login here. */}
+            <input
+              type="text"
+              {...noAutofill}
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              disabled={loginLocked}
+              value={loginLocked ? "" : draft.password}
+              onChange={set("password")}
+              placeholder={loginNote || "Enter password"}
+              aria-invalid={!!errors.password}
+              aria-describedby={problems.length ? "pa-errors" : undefined}
+              className={`min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted disabled:cursor-not-allowed ${showPassword ? "" : "[-webkit-text-security:disc]"}`}
+            />
+            <EyeToggle show={showPassword} onToggle={() => setShowPassword((v) => !v)} disabled={loginLocked} />
+          </label>
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex h-8 shrink-0 items-center rounded-lg bg-header px-3 text-[13px] font-semibold text-white hover:opacity-90 disabled:opacity-60 dark:bg-accent dark:text-header"
+          >
+            {saving && <Spinner />}
+            {saving ? "Saving..." : "Save"}
+          </button>
+          <button type="button" onClick={cancel} disabled={saving} className="h-8 shrink-0 rounded-lg border border-line px-3 text-[13px] font-semibold hover:bg-track/50 disabled:opacity-50">
+            Cancel
+          </button>
+          {(problems.length > 0 || formError) && (
+            <p id="pa-errors" role="alert" className="basis-full text-[13px] font-medium text-st-red-strong">
+              {problems.map((f) => `${ACCESS_LABELS[f]}: ${errors[f]}`).join(" ") || formError}
+            </p>
+          )}
+        </form>
+      </>
+    );
+  }
+
+  const url = /^https?:\/\//i.test(p.accessUrl) ? p.accessUrl : "";
+  const editButton = (
+    <button
+      type="button"
+      onClick={startEdit}
+      className={`${accessChip} shrink-0 font-semibold text-ink hover:bg-track/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-st-blue/40 ${isEmpty ? "border-dashed" : ""}`}
+    >
+      {editIcon}
+      {isEmpty ? "Add Access Details" : "Edit Access Details"}
+    </button>
+  );
+
+  return (
+    <>
+      {divider}
+      {isEmpty ? (
+        <span className="text-[13px] text-muted">No access details yet</span>
+      ) : (
+        <>
+          <span className={accessChip} title={p.accessUrl || undefined}>
+            <span className={accessChipLabel}>URL</span>
+            {url ? (
+              <a href={url} target="_blank" rel="noopener noreferrer" className="truncate text-st-blue hover:underline sm:max-w-[16rem]">
+                {url.replace(/^https?:\/\//i, "")}
+              </a>
+            ) : (
+              <span className="truncate text-muted">Not added</span>
+            )}
+          </span>
+          <span className={accessChip} title={!canLogin ? restrictedTitle : undefined}>
+            <span className={accessChipLabel}>Username</span>
+            <span className={`truncate sm:max-w-[12rem] ${loginNote || !login.username ? "text-muted" : "font-mono"}`}>{loginNote || login.username || "Not added"}</span>
+          </span>
+          <span className={accessChip} title={!canLogin ? restrictedTitle : undefined}>
+            <span className={accessChipLabel}>Password</span>
+            <span className={`truncate sm:max-w-[12rem] ${loginNote || !login.password ? "text-muted" : "font-mono"}`}>
+              {loginNote || (login.password ? (showPassword ? login.password : PASSWORD_MASK) : "Not added")}
+            </span>
+            {!loginNote && login.password && <EyeToggle show={showPassword} onToggle={() => setShowPassword((v) => !v)} />}
+          </span>
+          {canLogin && loadState === "error" && (
+            <button
+              type="button"
+              onClick={() => {
+                setLoadState("loading");
+                setAttempt((n) => n + 1);
+              }}
+              className="text-[13px] font-semibold text-st-blue underline-offset-2 hover:underline"
+            >
+              Retry
+            </button>
+          )}
+        </>
+      )}
+      {editButton}
+      <span aria-live="polite" className={notice ? "text-[13px] font-medium text-st-green" : "sr-only"}>
+        {notice}
+      </span>
+    </>
+  );
+}
+
 function ProjectDetail({
   p,
   now,
@@ -1118,6 +1440,7 @@ function ProjectDetail({
   onEdit,
   onBack,
   onSwitch,
+  onMoveToLive,
 }: {
   p: Project;
   now: Date | null;
@@ -1126,6 +1449,7 @@ function ProjectDetail({
   onEdit: () => void;
   onBack: () => void; // back to the list of all projects
   onSwitch: (id: string) => void; // show another project's details in place
+  onMoveToLive: () => void; // upcoming projects only: asks for confirmation first
 }) {
   const [objective, setObjective] = useState("");
   const candidates = team.filter((m) => !p.members.some((x) => x.name === m.name));
@@ -1212,7 +1536,7 @@ function ProjectDetail({
           </button>
           <span className="hidden h-6 w-px shrink-0 bg-line sm:block" aria-hidden />
           <h2 className="min-w-0 flex-1 basis-full break-words text-2xl font-bold leading-tight tracking-tight sm:basis-0">{p.name}</h2>
-          <div className="flex w-full gap-2 sm:w-auto">
+          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
             <ProjectPicker currentId={p.id} onPick={onSwitch} />
             <button
               type="button"
@@ -1224,14 +1548,29 @@ function ProjectDetail({
               </svg>
               Edit Project
             </button>
+            {p.category === "upcoming" && (
+              <button
+                type="button"
+                onClick={onMoveToLive}
+                className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-st-green bg-st-green/10 px-4 text-[15px] font-semibold text-st-green hover:bg-st-green/15"
+              >
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden>
+                  <path d="M4 10h11M11 5.5 15.5 10 11 14.5" />
+                </svg>
+                Move to Live Projects
+              </button>
+            )}
           </div>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          {p.category === "upcoming" && <span className={UPCOMING_PILL}>Upcoming</span>}
           <span className="inline-block rounded-full border border-line px-2.5 text-[13px] font-semibold leading-6">{p.phase}</span>
           <StatusBadge status={status} />
           {p.client && <span className="inline-block rounded-full bg-track/70 px-2.5 py-0.5 text-sm text-muted">Client: {p.client}</span>}
           <span className="inline-block rounded-full bg-track/70 px-2.5 py-0.5 text-sm text-muted">{p.department}</span>
           <PriorityPill priority={p.priority} />
+          {/* Project URL, username and password, beside the badges (wraps below them on narrow screens). */}
+          <ProjectAccessBar p={p} />
         </div>
       </section>
 
@@ -1597,9 +1936,18 @@ export function ProjectsView({
   const [mode, setMode] = useState<"cards" | "timeline">("cards");
   const [sort, setSort] = useState<Sort>("worked");
   const today = useToday();
-  useStore(); // re-sort when tasks or daily summaries reload
-  const [filter, setFilter] = useState<ProjectStatus | "all">("all");
-  const [phase, setPhase] = useState<ProjectPhase | "all">("all");
+  // Re-sorts when tasks or daily summaries reload. Live / Upcoming is shared with the Overview's Daily Work Summary.
+  const { projectCategory: category } = useStore();
+  const setCategory = setProjectCategory;
+  // Live and Upcoming are separate lists, each with its own search and filters.
+  const [views, setViews] = useState<Record<ProjectCategory, ListView>>({ live: EMPTY_VIEW, upcoming: EMPTY_VIEW });
+  const { filter, phase, query } = views[category];
+  const setView = (patch: Partial<ListView>) => setViews((v) => ({ ...v, [category]: { ...v[category], ...patch } }));
+  const setFilter = (value: ProjectStatus | "all") => setView({ filter: value });
+  const setPhase = (value: ProjectPhase | "all") => setView({ phase: value });
+  const [moving, setMoving] = useState<Project | null>(null); // Move to Live Projects confirmation
+  const [moveBusy, setMoveBusy] = useState(false);
+  const [moveError, setMoveError] = useState("");
   const [selected, setSelected] = useState<string | null>(focusId);
   const [creating, setCreating] = useState(false);
   const [addingTaskFor, setAddingTaskFor] = useState<string | null>(null); // project the New Task dialog was opened for
@@ -1607,7 +1955,10 @@ export function ProjectsView({
   const [notice, setNotice] = useState("");
 
   // Card counts follow the Health dropdown, so each card's number is exactly what clicking it shows.
-  const healthMatches = projects.filter((p) => filter === "all" || projectStatus(p) === filter);
+  const source = category === "live" ? projects : upcomingProjects;
+  const q = query.trim().replace(/\s+/g, " ").toLowerCase();
+  const searched = q ? source.filter((p) => [p.name, p.client, p.department, p.lead].some((s) => s.toLowerCase().includes(q))) : source;
+  const healthMatches = searched.filter((p) => filter === "all" || projectStatus(p) === filter);
   // "Most worked today": most people working on it today first, then most tasks today; projects with no work today
   // keep the "needs attention" order below them.
   const worked = sort === "worked" ? workOn(today) : null;
@@ -1616,17 +1967,16 @@ export function ProjectsView({
     const y = worked?.get(b.id);
     return (y?.people.size ?? 0) - (x?.people.size ?? 0) || (y?.tasks ?? 0) - (x?.tasks ?? 0) || sorters.attention(a, b);
   };
-  const list = healthMatches.filter((p) => phase === "all" || p.phase === phase).sort(sort === "worked" ? byWork : sorters[sort]);
-  const phaseCount = (s: ProjectPhase | "all") =>
-    s === "all" ? healthMatches.length : healthMatches.filter((p) => p.phase === s).length;
-  const filtered = filter !== "all" || phase !== "all";
-  const clearFilters = () => {
-    setFilter("all");
-    setPhase("all");
-  };
+  // Summary cards: the selected category's records as last loaded from the server (refetched after every change).
+  const summary = phaseSummary(source, PHASES);
+  // A status whose last project moved away loses its card; its filter then falls back to All.
+  const activePhase = phase !== "all" && summary.statuses.some((x) => x.phase === phase) ? phase : "all";
+  const list = healthMatches.filter((p) => activePhase === "all" || p.phase === activePhase).sort(sort === "worked" ? byWork : sorters[sort]);
+  const filtered = filter !== "all" || activePhase !== "all" || !!q;
+  const clearFilters = () => setView(EMPTY_VIEW);
   // The chosen project is looked up among all projects (not the filtered list), so a filter can never hide it.
   // No project chosen (or it no longer exists) -> the list of all project cards is shown instead.
-  const current = selected === null ? undefined : projects.find((p) => p.id === selected);
+  const current = selected === null ? undefined : [...projects, ...upcomingProjects].find((p) => p.id === selected);
   // The New Task dialog belongs to the project it was opened for: showing another project closes it, so its
   // heading, project, employee list and fields can never describe different projects.
   if (addingTaskFor !== null && addingTaskFor !== current?.id) setAddingTaskFor(null);
@@ -1639,14 +1989,52 @@ export function ProjectsView({
   // Switching between the list and one project replaces the whole page content, so start each at the top.
   const select = (id: string) => {
     // Project data is already loaded, so switching is instant; one removed since the last refresh can't be shown.
-    if (!projects.some((p) => p.id === id)) return flash("That project is no longer available.");
+    if (![...projects, ...upcomingProjects].some((p) => p.id === id)) return flash("That project is no longer available.");
     setSelected(id);
     window.scrollTo({ top: 0 });
   };
   const backToList = () => {
+    // Back to the list the project is in now (e.g. Live after it was moved there).
+    if (current) setCategory(current.category);
     setSelected(null);
     window.scrollTo({ top: 0 });
   };
+
+  // The project keeps everything else; both lists, their counts and the dashboard figures are refetched.
+  const moveToLive = async () => {
+    if (!moving || moveBusy) return;
+    setMoveBusy(true);
+    setMoveError("");
+    try {
+      await mutate(() => api.updateProject(numericId(moving.id), { category: "live" }), SCOPES.projectEdit);
+      flash(`${moving.name} moved to Live Projects.`);
+      setCategory("live");
+      setMoving(null);
+    } catch (e) {
+      setMoveError(errorMessage(e));
+    } finally {
+      setMoveBusy(false);
+    }
+  };
+
+  const categoryTab = (value: ProjectCategory, label: string, count: number) => (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={category === value}
+      onClick={() => setCategory(value)}
+      className={`inline-flex h-10 items-center gap-2 rounded-lg px-4 text-[15px] font-semibold transition-colors ${
+        category === value ? "bg-header text-white shadow-sm dark:bg-accent dark:text-header" : "text-muted hover:bg-track/60 hover:text-ink"
+      }`}
+    >
+      {label}
+      <span
+        className={`rounded-full px-2 text-[13px] leading-5 ${category === value ? "bg-white/20 dark:bg-header/15" : "bg-track text-ink"}`}
+      >
+        {count}
+      </span>
+    </button>
+  );
 
   const toggleBtn = (m: "cards" | "timeline", label: string) => (
     <button
@@ -1673,17 +2061,36 @@ export function ProjectsView({
           onEdit={() => setEditingProject(current)}
           onBack={backToList}
           onSwitch={select}
+          onMoveToLive={() => {
+            setMoveError("");
+            setMoving(current);
+          }}
         />
       ) : (
       <>
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h2 className="text-[1.625rem] font-bold leading-tight tracking-tight">Projects</h2>
+      <div role="tablist" aria-label="Project category" className="inline-flex gap-1 rounded-xl border border-line bg-surface p-1 shadow-sm">
+        {categoryTab("live", "Live Projects", projects.length)}
+        {categoryTab("upcoming", "Upcoming Projects", upcomingProjects.length)}
+      </div>
+      {/* Title on the left takes the free width; the toolbar stays on one line at the right (it wraps below on small screens). */}
+      <div className="flex flex-wrap items-center justify-between gap-4 xl:flex-nowrap">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-[1.625rem] font-bold leading-tight tracking-tight">{category === "live" ? "Live Projects" : "Upcoming Projects"}</h2>
           <p className="mt-1 text-muted">
-            {plural(projects.length, "project")} across the company. Select one for the full picture.
+            {category === "live"
+              ? `${plural(projects.length, "project")} in progress across the company. Select one for the full picture.`
+              : `${plural(upcomingProjects.length, "project")} planned. Open one to prepare it, then move it to Live Projects when work starts.`}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 xl:shrink-0 xl:flex-nowrap">
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setView({ query: e.target.value })}
+            placeholder={category === "live" ? "Search live projects" : "Search upcoming projects"}
+            aria-label="Search projects"
+            className={`${control} w-full placeholder:text-muted sm:w-56`}
+          />
           <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label="Sort" className={`${control} w-52`}>
             {SORTS.map((s) => (
               <option key={s.value} value={s.value}>
@@ -1709,28 +2116,35 @@ export function ProjectsView({
           </div>
           <button
             onClick={() => setCreating(true)}
-            className="rounded-lg bg-header px-5 py-2 text-[15px] font-semibold text-white hover:opacity-90 dark:bg-accent dark:text-header"
+            className="shrink-0 whitespace-nowrap rounded-lg bg-header px-5 py-2 text-[15px] font-semibold text-white hover:opacity-90 dark:bg-accent dark:text-header"
           >
             New project
           </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 desk:grid-cols-6 xl:gap-4">
-        {PHASE_CARDS.map((c) => (
+      <div className="flex flex-wrap gap-3 xl:gap-4" aria-label={`${category === "live" ? "Live" : "Upcoming"} projects by status`}>
+        <PhaseCard
+          card={{ label: "All Projects", sub: category === "live" ? "Every live project" : "Every upcoming project", bar: "bg-header dark:bg-accent", text: "text-ink" }}
+          count={summary.total}
+          total
+          active={activePhase === "all"}
+          onClick={() => setPhase("all")}
+        />
+        {summary.statuses.map(({ phase: value, count }) => (
           <PhaseCard
-            key={c.value}
-            card={c}
-            count={phaseCount(c.value)}
-            active={phase === c.value}
+            key={value}
+            card={phaseLook(value)}
+            count={count}
+            active={activePhase === value}
             // Clicking the selected card again goes back to all projects.
-            onClick={() => setPhase(phase === c.value ? "all" : c.value)}
+            onClick={() => setPhase(activePhase === value ? "all" : (value as ProjectPhase))}
           />
         ))}
       </div>
       {filtered && (
         <p className="-mt-3 text-sm text-muted">
-          Showing {list.length} of {projects.length}
+          Showing {list.length} of {source.length}
           <button onClick={clearFilters} className="ml-2 font-semibold text-st-blue underline-offset-2 hover:underline">
             Clear filters
           </button>
@@ -1741,7 +2155,11 @@ export function ProjectsView({
         <Timeline list={list} now={now} onSelect={select} />
       ) : list.length === 0 ? (
         <p className="rounded-xl border border-dashed border-line bg-surface py-12 text-center text-muted">
-          {projects.length === 0 ? "No projects yet. Use New project to create the first one." : "No projects match this filter."}
+          {source.length > 0
+            ? "No projects match this search or filter."
+            : category === "live"
+              ? "No live projects yet. Use New project to create one, or move an upcoming project to Live Projects."
+              : "No upcoming projects. Use New project to add one."}
         </p>
       ) : (
         <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 desk:grid-cols-3">
@@ -1776,8 +2194,26 @@ export function ProjectsView({
           }}
         />
       )}
+      {moving && (
+        <ConfirmDialog
+          title="Move to Live Projects?"
+          message={
+            <>
+              <b className="text-ink">{moving.name}</b> will move from Upcoming Projects to Live Projects and count in the live dashboard figures.
+              Its details, team, tasks and access details stay as they are.
+            </>
+          }
+          confirmLabel="Move to Live Projects"
+          busyLabel="Moving..."
+          busy={moveBusy}
+          error={moveError}
+          onConfirm={() => void moveToLive()}
+          onCancel={() => !moveBusy && setMoving(null)}
+        />
+      )}
       {creating && (
         <ProjectDialog
+          newCategory={category}
           onClose={() => setCreating(false)}
           onSaved={(id) => {
             setCreating(false);

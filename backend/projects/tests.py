@@ -72,7 +72,7 @@ class ProjectApiTests(ApiTestCase):
         lead = self.member()
         res = self.post("/projects/", self.valid(lead))
         self.assertEqual(res.status_code, 201)
-        self.assertEqual(res.data["phase"], "In Progress")
+        self.assertEqual(res.data["phase"], "Development In Progress")
         self.assertEqual(res.data["department"], "General")
         self.assertEqual(res.data["progress"], 0)
         self.assertEqual(res.data["members"][0]["role"], "Project Lead")
@@ -125,18 +125,18 @@ class ProjectApiTests(ApiTestCase):
 
     def test_patch_priority_client_and_new_phases_are_logged(self):
         project = self.project(name="P")
-        res = self.patch(f"/projects/{project.id}/", {"priority": "High", "client": "Globex", "phase": "Cancelled"})
+        res = self.patch(f"/projects/{project.id}/", {"priority": "High", "client": "Globex", "phase": "Deployed"})
         self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual((res.data["priority"], res.data["client"], res.data["phase"]), ("High", "Globex", "Cancelled"))
+        self.assertEqual((res.data["priority"], res.data["client"], res.data["phase"]), ("High", "Globex", "Deployed"))
         texts = set(ActivityLog.objects.values_list("description", flat=True))
         self.assertIn("You changed the priority of P from Medium to High", texts)
         self.assertIn("You changed the client of P to Globex", texts)
-        self.assertIn("You changed P from In Progress to Cancelled", texts)
+        self.assertIn("You changed P from Development In Progress to Deployed", texts)
 
     def test_future_start_means_not_started(self):
         lead = self.member()
         res = self.post("/projects/", self.valid(lead, start_date=day(3).isoformat()))
-        self.assertEqual(res.data["phase"], "Not Started")
+        self.assertEqual(res.data["phase"], "Planning")
 
     def test_create_validation(self):
         lead = self.member()
@@ -175,11 +175,11 @@ class ProjectApiTests(ApiTestCase):
     def test_patch_fields_logs_and_validation(self):
         project = self.project(name="P", start=-10, end=10)
         path = f"/projects/{project.id}/"
-        res = self.patch(path, {"phase": "At Risk", "progress": 40, "end_date": day(20).isoformat()})
+        res = self.patch(path, {"phase": "UAT In Progress", "progress": 40, "end_date": day(20).isoformat()})
         self.assertEqual(res.status_code, 200)
-        self.assertEqual((res.data["phase"], res.data["progress"]), ("At Risk", 40))
+        self.assertEqual((res.data["phase"], res.data["progress"]), ("UAT In Progress", 40))
         texts = set(project.activity.values_list("description", flat=True))
-        self.assertIn("You changed P from In Progress to At Risk", texts)
+        self.assertIn("You changed P from Development In Progress to UAT In Progress", texts)
         self.assertIn("You updated progress from 0% to 40%", texts)
         self.assertTrue(any(t.startswith("You moved the deadline to") for t in texts))
         self.assertEqual(self.patch(path, {"progress": 101}).status_code, 400)
@@ -570,6 +570,21 @@ class ProjectAccessApiTests(ApiTestCase):
         self.assertNotIn("new-pass", logged)
         self.assertNotIn("s3cret!", logged)
 
+    def test_each_project_keeps_its_own_login(self):
+        a = self.create(name="Alpha", **self.LOGIN).data["id"]
+        b = self.create(name="Beta").data["id"]
+        res = self.patch(f"/projects/{b}/", {"access_url": "https://beta.example.com", "access_username": "beta-user", "access_password": "beta-pass"})
+        self.assertEqual(res.status_code, 200)
+        # Switching between the two projects returns each one's own details.
+        self.assertEqual(self.access(a).data, {"username": "admin", "password": "s3cret!"})
+        self.assertEqual(self.access(b).data, {"username": "beta-user", "password": "beta-pass"})
+        self.assertEqual(self.get(f"/projects/{a}/").data["access_url"], self.LOGIN["access_url"])
+        self.assertEqual(self.get(f"/projects/{b}/").data["access_url"], "https://beta.example.com")
+        # Updating one leaves the other alone.
+        self.patch(f"/projects/{a}/", {"access_username": "alpha-new"})
+        self.assertEqual(self.access(a).data, {"username": "alpha-new", "password": "s3cret!"})
+        self.assertEqual(self.access(b).data, {"username": "beta-user", "password": "beta-pass"})
+
     def test_resending_unchanged_values_is_not_a_change(self):
         pid = self.create(**self.LOGIN).data["id"]
         before = ActivityLog.objects.count()
@@ -632,3 +647,138 @@ class ProjectAccessApiTests(ApiTestCase):
         self.sign_in(self.plain)
         self.assertEqual(self.get("/projects/").status_code, 200)
         self.assertEqual(self.access(pid).status_code, 403)
+
+
+class ArchivedProjectTests(ApiTestCase):
+    """Archived projects leave every listing but keep their history."""
+
+    def test_archived_project_is_hidden_but_history_is_kept(self):
+        person = self.member(name="Archived Worker")
+        active = self.project(name="Active One")
+        old = self.project(name="Old One")
+        ProjectMember.objects.create(project=old, member=person)
+        self.task(project=old, owner=person, title="Old work")
+        Project.all_objects.filter(pk=old.pk).update(archived=True)
+
+        listed = self.get("/projects/").json()
+        self.assertEqual([p["name"] for p in listed["results"]], ["Active One"])
+        self.assertEqual(self.get(f"/projects/{old.pk}/").status_code, 404)
+        self.assertNotIn("Old work", [t["title"] for t in self.get("/tasks/").json()["results"]])
+        profile = self.get(f"/members/{person.pk}/").json()
+        self.assertEqual(profile["projects"], [])
+        self.assertEqual(profile["open_tasks"], 0)
+        # Not selectable for new work
+        self.assertEqual(self.post("/tasks/", {"title": "x", "project_id": old.pk, "owner_id": person.pk}).status_code, 400)
+
+        # Editing the person's project list leaves the archived membership alone
+        res = self.patch(f"/members/{person.pk}/", {"memberships": [{"project_id": active.pk}]})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertTrue(ProjectMember.objects.filter(project=old, member=person).exists())
+        self.assertEqual(Project.all_objects.get(pk=old.pk).tasks.count(), 1)
+
+
+class ReplaceProjectListingCommandTests(ApiTestCase):
+    def run_command(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        call_command("replace_project_listing", *args, stdout=StringIO())
+
+    def test_replaces_listing_keeps_renames_and_is_idempotent(self):
+        from projects.management.commands.replace_project_listing import PROJECTS
+
+        royal = self.project(name="Royal - HRMS")
+        kept = self.project(name="Eskoolia")
+        gone = self.project(name="Asset Management")
+        duplicate = self.project(name="Eskoolia", lead=kept.lead)
+
+        self.run_command("--dry-run")
+        self.assertEqual(Project.objects.count(), 4)
+
+        self.run_command()
+        self.assertEqual(sorted(Project.objects.values_list("name", flat=True)), sorted(PROJECTS))
+        self.assertEqual(Project.objects.get(pk=royal.pk).name, "Royal HRMS")  # same id, history kept
+        self.assertTrue(Project.objects.filter(pk=kept.pk).exists())
+        self.assertTrue(Project.all_objects.get(pk=gone.pk).archived)
+        self.assertTrue(Project.all_objects.get(pk=duplicate.pk).archived)
+
+        self.run_command()  # second run changes nothing
+        self.assertEqual(Project.objects.count(), 22)
+        self.assertEqual(Project.all_objects.count(), 24)
+
+
+class ProjectCategoryTests(ApiTestCase):
+    """Live and upcoming projects are listed separately; upcoming ones stay out of the dashboard figures."""
+
+    def test_list_filters_by_category_and_move_to_live_keeps_the_project(self):
+        live = self.project(name="Live One")
+        upcoming = self.project(name="Soon", category="upcoming", progress=10)
+        self.task(project=upcoming, title="Prep")
+        member_count = upcoming.memberships.count()
+
+        names = lambda **p: [r["name"] for r in self.get("/projects/", **p).data["results"]]  # noqa: E731
+        self.assertEqual(names(), ["Live One"])  # live is the default
+        self.assertEqual(names(category="live"), ["Live One"])
+        self.assertEqual(names(category="upcoming"), ["Soon"])
+        self.assertEqual(sorted(names(category="all")), ["Live One", "Soon"])
+        self.assertEqual(self.get("/projects/", category="nope").status_code, 400)
+        self.assertEqual(self.get(f"/projects/{upcoming.pk}/").data["category"], "upcoming")  # details still open
+        self.assertEqual(self.get("/dashboard/summary/").data["total"], 1)
+
+        res = self.patch(f"/projects/{upcoming.pk}/", {"category": "live"})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual((res.data["category"], res.data["progress"], res.data["name"]), ("live", 10, "Soon"))
+        self.assertEqual(Project.objects.get(pk=upcoming.pk).memberships.count(), member_count)
+        self.assertEqual(sorted(names()), ["Live One", "Soon"])
+        self.assertEqual(names(category="upcoming"), [])
+        self.assertEqual(self.get("/dashboard/summary/").data["total"], 2)
+        self.assertTrue(ActivityLog.objects.filter(action="project.category", description="You moved Soon to Live Projects").exists())
+        self.assertEqual(self.patch(f"/projects/{live.pk}/", {"category": "later"}).status_code, 400)
+
+    def test_editing_a_persons_projects_leaves_upcoming_teams_alone(self):
+        person = self.member(name="Planner")
+        live = self.project(name="Live Two")
+        soon = self.project(name="Later", category="upcoming", lead=person)  # person leads it
+        res = self.patch(f"/members/{person.pk}/", {"memberships": [{"project_id": live.pk}]})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertTrue(ProjectMember.objects.filter(project=soon, member=person, role="Project Lead").exists())
+        self.assertTrue(ProjectMember.objects.filter(project=live, member=person).exists())
+
+    def test_new_project_can_start_upcoming(self):
+        res = self.post("/projects/", {"name": "Planned", "category": "upcoming"})
+        self.assertEqual((res.status_code, res.data["category"]), (201, "upcoming"))
+        self.assertEqual(self.post("/projects/", {"name": "Default"}).data["category"], "live")
+
+
+class AddUpcomingProjectsCommandTests(ApiTestCase):
+    def run_command(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        call_command("add_upcoming_projects", *args, stdout=StringIO())
+
+    def test_reuses_archived_records_without_duplicates_and_is_idempotent(self):
+        from projects.management.commands.add_upcoming_projects import UPCOMING
+
+        old = self.project(name="Sria Website (Company Website)", phase="On Hold")
+        Project.all_objects.filter(pk=old.pk).update(archived=True)
+        cased = self.project(name="Ticketing tool")
+        Project.all_objects.filter(pk=cased.pk).update(archived=True)
+        live = self.project(name="Kept Live")
+
+        self.run_command("--dry-run")
+        self.assertEqual(Project.objects.filter(category="upcoming").count(), 0)
+
+        self.run_command()
+        upcoming = Project.objects.filter(category="upcoming")
+        self.assertEqual(sorted(upcoming.values_list("name", flat=True)), sorted(UPCOMING))
+        self.assertEqual(Project.objects.get(pk=old.pk).name, "Sria Website")  # same record, renamed
+        self.assertEqual(Project.objects.get(pk=old.pk).phase, "Planning")
+        self.assertEqual(Project.objects.get(pk=cased.pk).name, "Ticketing Tool")
+        self.assertEqual(Project.objects.get(pk=live.pk).category, "live")
+
+        self.run_command()
+        self.assertEqual(Project.objects.filter(category="upcoming").count(), 26)
+        self.assertEqual(Project.all_objects.count(), 27)  # 24 new + 2 reused + 1 live

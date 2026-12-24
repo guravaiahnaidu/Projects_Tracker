@@ -9,8 +9,18 @@ export type TaskState = "not-started" | "in-progress" | "blocked" | "done";
 export type Priority = "Critical" | "High" | "Medium" | "Low";
 export const PRIORITIES: Priority[] = ["Low", "Medium", "High", "Critical"];
 
-export type ProjectPhase = "Planning" | "Not Started" | "In Progress" | "Under Testing" | "At Risk" | "On Hold" | "No Updates" | "Completed" | "Cancelled";
+export type ProjectPhase =
+  | "Planning"
+  | "Development In Progress"
+  | "Testing In Progress"
+  | "UAT In Progress"
+  | "Ready For Deployment"
+  | "Deployed"
+  | "On Hold";
 export type ProjectPriority = "Low" | "Medium" | "High" | "Critical";
+
+/** Live projects are being worked on; upcoming ones are planned and kept out of every live figure. */
+export type ProjectCategory = "live" | "upcoming";
 
 export const PROJECT_PRIORITIES: ProjectPriority[] = ["Low", "Medium", "High", "Critical"];
 
@@ -26,6 +36,7 @@ export interface Project {
   department: string;
   client: string; // "" = no client (optional)
   lead: string; // "" = no lead (optional)
+  category: ProjectCategory;
   phase: ProjectPhase; // status set by the project lead
   priority: ProjectPriority;
   description: string;
@@ -37,7 +48,8 @@ export interface Project {
   progressSet: number; // the progress set on the project itself (0 = not set)
   tasksStarted: number; // tasks in progress, blocked or done: any of these means the project has started
   decision?: string; // what leadership needs to decide, if anything
-  accessUrl: string; // website link, "" = none (the saved login is fetched only by the edit form)
+  accessUrl: string; // website link, "" = none
+  hasAccessLogin: boolean; // a username or password is saved (the values are fetched separately, only for permitted managers)
   objectives: string[];
   members: ProjectMember[];
   history: Activity[];
@@ -87,7 +99,8 @@ export interface Member {
   startDate?: string | null; // YYYY-MM-DD
 }
 
-export const projects: Project[] = [];
+export const projects: Project[] = []; // live projects: everything outside the Projects tab's Upcoming view uses these
+export const upcomingProjects: Project[] = [];
 export const tasks: Task[] = [];
 export const team: Member[] = [];
 export const departments: string[] = [];
@@ -203,7 +216,11 @@ export interface KeyDate {
 
 export const keyDates = (withinDays = 30): KeyDate[] => dashboardCache.keyDates.filter((k) => k.offset <= withinDays);
 
-export const projectById = (id: string) => projects.find((p) => p.id === id)!;
+export const projectById = (id: string) => (projects.find((p) => p.id === id) ?? upcomingProjects.find((p) => p.id === id))!;
+
+/** A daily update's project name. Archived projects are not in `projects`, so the server's name is the fallback. */
+export const updateProjectName = (u: Pick<DailyUpdate, "projectId" | "projectName">) =>
+  (projects.find((p) => p.id === u.projectId) ?? upcomingProjects.find((p) => p.id === u.projectId))?.name ?? u.projectName;
 
 export type TaskBucket = "overdue" | "today" | "blocked" | "upcoming" | "done";
 
@@ -289,6 +306,7 @@ export interface DailyUpdate {
   employeeId: string;
   employeeName: string;
   projectId: string;
+  projectName: string; // from the server; used when the project is archived and not in `projects`
   date: string; // YYYY-MM-DD, the working day the update covers
   completed: string[];
   inProgress: string[];

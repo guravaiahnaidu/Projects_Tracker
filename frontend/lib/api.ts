@@ -1,7 +1,7 @@
 // Centralised client for the Django REST backend. Every network call in the UI goes through here.
 // The base URL includes the backend's /api prefix; paths below are relative to it (e.g. "/members/" -> /api/members/).
 
-import type { EmploymentType, MemberStatus, ProjectPhase, ProjectPriority } from "./data";
+import type { EmploymentType, MemberStatus, ProjectCategory, ProjectPhase, ProjectPriority } from "./data";
 
 const CONFIGURED_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/+$/, "");
 
@@ -232,6 +232,7 @@ export interface ApiProject {
   lead_name: string;
   phase: string;
   priority?: string;
+  category?: string; // "live" | "upcoming" (absent on older backends: live)
   description: string;
   start_date: string | null;
   end_date: string | null;
@@ -438,6 +439,7 @@ export interface ProjectInput {
   start_date?: string | null;
   end_date?: string | null;
   phase?: ProjectPhase; // omitted: the server derives it from the start date
+  category?: ProjectCategory; // omitted: live
   priority?: ProjectPriority;
   description?: string;
   access_url?: string;
@@ -457,6 +459,7 @@ export interface ProjectPatch {
   end_date?: string | null;
   progress?: number;
   decision?: string;
+  category?: ProjectCategory; // Move to Live Projects
   access_url?: string;
   access_username?: string;
   access_password?: string;
@@ -499,7 +502,7 @@ export const api = {
 
   // Projects
   /** Every project with objectives, members and open tasks in ONE request. */
-  listProjects: () => get<Paged<ApiProject>>("/projects/", { detail: 1 }),
+  listProjects: (category: ProjectCategory = "live") => get<Paged<ApiProject>>("/projects/", { detail: 1, category }),
   getProject: (id: number) => get<ApiProject>(`/projects/${id}/`),
   /** The saved project login (decrypted). Only the edit form asks for it. */
   getProjectAccess: (id: number) => get<{ username: string; password: string }>(`/projects/${id}/access/`),
@@ -530,8 +533,9 @@ export const api = {
   deleteTask: (id: number) => del(`/tasks/${id}/`),
 
   // Daily updates (the manager reviews them; employees' updates arrive through POST /daily-updates/)
-  listDailyUpdates: (limit = 100, offset = 0) =>
-    get<PagedWindow<ApiDailyUpdate> & { new_count: number }>("/daily-updates/", { limit, offset }),
+  // One category at a time: summaries on the other category (and on archived projects) stay out, "new" count included.
+  listDailyUpdates: (limit = 100, offset = 0, category: ProjectCategory = "live") =>
+    get<PagedWindow<ApiDailyUpdate> & { new_count: number }>("/daily-updates/", { limit, offset, category }),
   createDailyUpdate: (body: DailyUpdateInput) => post<ApiDailyUpdate>("/daily-updates/", body),
   markUpdateReviewed:(id: number) => patch<ApiDailyUpdate>(`/daily-updates/${id}/`, { review_status: "reviewed" }),
   editDailyUpdate: (id: number, body: DailyUpdateEditInput) => patch<ApiDailyUpdate>(`/daily-updates/${id}/`, body),

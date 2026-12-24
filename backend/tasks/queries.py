@@ -38,7 +38,7 @@ def group_q(group: str, on: date) -> Q:
 
 
 def group_counts(on: date, base=None) -> dict:
-    base = Task.objects.all() if base is None else base
+    base = Task.objects.filter(project__archived=False) if base is None else base
     return {g: base.filter(group_q(g, on)).count() for g in ALL_GROUPS}
 
 
