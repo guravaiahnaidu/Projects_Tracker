@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from members.models import STRETCHED_THRESHOLD, Member
 from projects import rules as project_rules
-from projects.models import Project
+from projects.models import Category, Project
 from tasks import rules as task_rules
 from tasks.models import Task
 
@@ -17,11 +17,11 @@ DUE_SOON_DAYS = 7
 
 
 def _projects():
-    return list(project_rules.with_task_stats(Project.objects.select_related("lead")).order_by("id"))
+    return list(project_rules.with_task_stats(Project.objects.filter(category=Category.LIVE).select_related("lead")).order_by("id"))
 
 
 def _tasks():
-    return sorted(Task.objects.select_related("project", "owner"), key=task_rules.sort_key)
+    return sorted(Task.objects.filter(project__archived=False, project__category=Category.LIVE).select_related("project", "owner"), key=task_rules.sort_key)
 
 
 def summary(on) -> dict:

@@ -6,6 +6,7 @@
 import { useSyncExternalStore } from "react";
 import {
   api,
+  ApiError,
   errorMessage,
   type ApiActivity,
   type ApiDailyUpdate,
@@ -30,6 +31,7 @@ import {
   projects,
   tasks,
   team,
+  upcomingProjects,
   type Activity,
   type AttentionItem,
   type DailyUpdate,
@@ -45,6 +47,7 @@ import {
   type Member,
   type Priority,
   type Project,
+  type ProjectCategory,
   type ProjectPhase,
   type ProjectPriority,
   type ProjectStatus,
@@ -115,6 +118,7 @@ export function mapProject(p: ApiProject, today: string = serverToday()): Projec
     department: p.department,
     client: p.client ?? "",
     lead: p.lead_name ?? "",
+    category: p.category === "upcoming" ? "upcoming" : "live",
     phase: p.phase as ProjectPhase,
     priority: (p.priority ?? "Medium") as ProjectPriority,
     description: p.description,
@@ -127,6 +131,7 @@ export function mapProject(p: ApiProject, today: string = serverToday()): Projec
     tasksStarted: p.task_stats?.started ?? 0,
     decision: p.decision || undefined,
     accessUrl: p.access_url ?? "",
+    hasAccessLogin: !!p.has_access_login,
     objectives: (p.objectives ?? []).map((o) => o.description),
     members: (p.members ?? []).map((m) => ({ name: m.name, role: m.role, memberId: m.member_id })),
     history: [],
@@ -221,6 +226,7 @@ export const mapDailyUpdate = (u: ApiDailyUpdate): DailyUpdate => ({
   employeeId: String(u.employee),
   employeeName: u.employee_name,
   projectId: String(u.project),
+  projectName: u.project_name,
   date: u.date,
   completed: u.completed,
   inProgress: u.in_progress,
@@ -310,6 +316,8 @@ export interface StoreState {
   newUpdates: number;
   /** Paging state of the decision history (`decisionRecords` holds the loaded rows). */
   decisionsFeed: FeedInfo;
+  /** Live or Upcoming, chosen on the Projects tab or the Overview: the Daily Work Summary shows that category only. */
+  projectCategory: ProjectCategory;
 }
 
 let state: StoreState = {
@@ -323,6 +331,7 @@ let state: StoreState = {
   updatesFeed: readyFeed(0),
   newUpdates: 0,
   decisionsFeed: readyFeed(0),
+  projectCategory: "live",
 };
 const listeners = new Set<() => void>();
 
@@ -378,11 +387,13 @@ interface Fetched {
   members?: ApiMember[];
   departments?: string[];
   projects?: ApiProject[];
+  upcomingProjects?: ApiProject[];
   tasks?: ApiTask[];
   dailyUpdates?: FeedRows<ApiDailyUpdate> & { newCount: number };
   decisionHistory?: FeedRows<ApiDecisionRecord>;
   activity?: FeedRows;
   histories?: Record<string, FeedRows>;
+  goneHistories?: string[]; // opened projects that no longer exist (deleted): their cached history is dropped
   dashboard?: {
     summary: ApiSummary;
     attention: ApiAttention[];
@@ -408,7 +419,10 @@ async function fetchGroups(groups: ReadonlySet<RefreshGroup>): Promise<Fetched> 
   if (groups.has("today")) run(async () => void (out.today = await api.today()));
   if (groups.has("members")) run(async () => void (out.members = (await api.listMembers()).results));
   if (groups.has("departments")) run(async () => void (out.departments = (await api.listDepartments()).results));
-  if (groups.has("projects")) run(async () => void (out.projects = (await api.listProjects()).results));
+  if (groups.has("projects")) {
+    run(async () => void (out.projects = (await api.listProjects("live")).results));
+    run(async () => void (out.upcomingProjects = (await api.listProjects("upcoming")).results));
+  }
   if (groups.has("tasks")) run(async () => void (out.tasks = (await api.listTasks()).results));
   if (groups.has("dailyUpdates")) {
     // Re-read as many rows as are loaded now (at least one page), so a refetch never shrinks or duplicates the list.
@@ -418,7 +432,7 @@ async function fetchGroups(groups: ReadonlySet<RefreshGroup>): Promise<Fetched> 
       const r = await reloadLoaded(
         loaded,
         async (limit, offset) => {
-          const p = await api.listDailyUpdates(limit, offset);
+          const p = await api.listDailyUpdates(limit, offset, state.projectCategory);
           newCount = p.new_count;
           return p;
         },
@@ -443,11 +457,20 @@ async function fetchGroups(groups: ReadonlySet<RefreshGroup>): Promise<Fetched> 
     });
     // Project histories that were opened are re-read to the same depth, so they never go stale.
     const histories: Record<string, FeedRows> = {};
+    const gone: string[] = [];
     out.histories = histories;
+    out.goneHistories = gone;
     for (const [id, items] of historyCache) {
       run(async () => {
         const total = state.histories[id]?.count ?? 0;
-        histories[id] = await reloadLoaded(items.length, (limit, offset) => api.projectHistory(Number(id), limit, offset), PAGE_SIZE, items.length > 0 && items.length >= total);
+        try {
+          histories[id] = await reloadLoaded(items.length, (limit, offset) => api.projectHistory(Number(id), limit, offset), PAGE_SIZE, items.length > 0 && items.length >= total);
+        } catch (e) {
+          // A project deleted after its history was opened: forget that history instead of failing the whole
+          // refresh (which would leave the deleted project, and everything else, on screen as before).
+          if (e instanceof ApiError && e.status === 404) gone.push(id);
+          else throw e;
+        }
       });
     }
   }
@@ -475,7 +498,7 @@ async function fetchGroups(groups: ReadonlySet<RefreshGroup>): Promise<Fetched> 
 
 /** Offsets are days from the server's today; recompute them in place from the stored ISO dates. */
 function recomputeOffsets(today: string) {
-  for (const p of projects) {
+  for (const p of [...projects, ...upcomingProjects]) {
     p.startOffset = p.startDate ? diffDays(p.startDate, today) : null;
     p.endOffset = p.endDate ? diffDays(p.endDate, today) : null;
   }
@@ -486,7 +509,7 @@ function recomputeOffsets(today: string) {
 }
 
 function attachHistories() {
-  for (const p of projects) p.history = historyCache.get(p.id) ?? [];
+  for (const p of [...projects, ...upcomingProjects]) p.history = historyCache.get(p.id) ?? [];
 }
 
 // The server date the dashboard figures were last fetched for. When the date moves on (a tab left open
@@ -503,11 +526,13 @@ function apply(data: Fetched) {
   if (data.members) replace(team, data.members.map(mapMember));
   if (data.departments) replace(departments, data.departments);
   if (data.projects) replace(projects, data.projects.map((p) => mapProject(p, today)));
+  if (data.upcomingProjects) replace(upcomingProjects, data.upcomingProjects.map((p) => mapProject(p, today)));
   if (data.tasks) replace(tasks, data.tasks.map((t) => mapTask(t, today)));
   if (data.dailyUpdates) replace(dailyUpdates, data.dailyUpdates.rows.map(mapDailyUpdate));
   if (data.decisionHistory) replace(decisionRecords, data.decisionHistory.rows.map(mapDecisionRecord));
   if (data.activity) replace(activity, data.activity.rows.map(mapActivity));
   if (data.histories) for (const [id, h] of Object.entries(data.histories)) historyCache.set(id, h.rows.map(mapActivity));
+  for (const id of data.goneHistories ?? []) historyCache.delete(id);
   if (data.dashboard) {
     dashboardCache.summary = mapSummary(data.dashboard.summary);
     dashboardCache.attention = data.dashboard.attention.map(mapAttention);
@@ -536,6 +561,7 @@ function apply(data: Fetched) {
   if (data.histories) {
     const histories = { ...state.histories };
     for (const [id, h] of Object.entries(data.histories)) histories[id] = readyFeed(h.count);
+    for (const id of data.goneHistories ?? []) delete histories[id];
     next.histories = histories;
   }
   setState(next);
@@ -546,9 +572,17 @@ function apply(data: Fetched) {
  * updates as soon as the server confirms instead of after the scoped refetch. The refetch still follows.
  */
 export function applyProject(p: ApiProject) {
-  const i = projects.findIndex((x) => x.id === String(p.id));
+  const id = String(p.id);
+  const from = projects.some((x) => x.id === id) ? projects : upcomingProjects;
+  const i = from.findIndex((x) => x.id === id);
   if (i < 0) return;
-  projects[i] = { ...mapProject(p), history: projects[i].history };
+  const next = { ...mapProject(p), history: from[i].history };
+  const to = next.category === "upcoming" ? upcomingProjects : projects;
+  if (to === from) from[i] = next;
+  else {
+    from.splice(i, 1); // moved between Live and Upcoming
+    to.push(next);
+  }
   setState({ version: state.version + 1 });
 }
 
@@ -763,13 +797,20 @@ async function loadMoreFeed<A extends HasId, T extends HasId>(o: {
   }
 }
 
+/** Switch between Live and Upcoming everywhere at once; the Daily Work Summary is reloaded for the new category. */
+export function setProjectCategory(category: ProjectCategory) {
+  if (category === state.projectCategory) return;
+  setState({ projectCategory: category });
+  void refresh(["dailyUpdates"]);
+}
+
 export const loadMoreDailyUpdates = () =>
   loadMoreFeed({
     rows: dailyUpdates,
     feed: () => state.updatesFeed,
     setFeed: (updatesFeed) => setState({ updatesFeed, version: state.version + 1 }),
     epoch: () => updatesEpoch,
-    fetchPage: (limit, offset) => api.listDailyUpdates(limit, offset),
+    fetchPage: (limit, offset) => api.listDailyUpdates(limit, offset, state.projectCategory),
     map: mapDailyUpdate,
   });
 

@@ -104,6 +104,24 @@ class DailyUpdateApiTests(ApiTestCase):
     def create(self, **extra):
         return self.post("/daily-updates/", self.body(**extra))
 
+    def test_category_filter_keeps_upcoming_and_archived_summaries_out_of_the_live_list(self):
+        from projects.models import Project
+
+        self.assertEqual(self.create().status_code, 201)  # on the live project
+        soon = self.project(name="Soon", category="upcoming")
+        old = self.project(name="Old")
+        for p in (soon, old):
+            DailyUpdate.objects.create(employee=self.person, project=p, date=day(0), completed=["x"])
+        Project.all_objects.filter(pk=old.pk).update(archived=True)
+
+        names = lambda **p: sorted(r["project_name"] for r in self.get("/daily-updates/", **p).data["results"])  # noqa: E731
+        self.assertEqual(names(category="live"), ["Portal"])
+        self.assertEqual(names(category="upcoming"), ["Soon"])
+        self.assertEqual(names(), ["Old", "Portal", "Soon"])  # default: all, history included
+        live = self.get("/daily-updates/", category="live").data
+        self.assertEqual((live["count"], live["new_count"]), (1, 1))
+        self.assertEqual(self.get("/daily-updates/", category="nope").status_code, 400)
+
     # --- create ---
     def test_create_persists_cleans_and_logs(self):
         res = self.create()

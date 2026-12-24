@@ -8,7 +8,7 @@ An executive dashboard for projects, tasks, deadlines and team workload.
 | `backend/` | Django 5 + Django REST Framework API, SQLite (`backend/db.sqlite3`) |
 | `empty.txt` | Frontend audit and backend specification (fields, rules, endpoints, test results, open decisions) |
 
-The two apps run separately. The frontend talks to the backend only through the REST API under `/api/v1/`.
+The two apps run separately. The frontend talks to the backend only through the REST API under `/api/`.
 
 ## Run the backend (http://127.0.0.1:8000)
 
@@ -44,7 +44,7 @@ The database starts empty. Add people first (Team tab), then projects and tasks.
 
 ```bash
 cd frontend
-cp .env.local.example .env.local   # NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000/api/v1
+cp .env.local.example .env.local   # NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api (production: https://<backend>/api)
 npm ci
 npm run dev
 ```

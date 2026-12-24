@@ -18,7 +18,7 @@ from tasks.models import Task
 from tasks.views import fmt_date, list_tasks_response
 
 from . import rules
-from .models import DEFAULT_ROLE, LEAD_ROLE, DecisionRecord, Outcome, Phase, Project, ProjectMember, ProjectObjective
+from .models import DEFAULT_ROLE, LEAD_ROLE, Category, DecisionRecord, Outcome, Phase, Project, ProjectMember, ProjectObjective
 from .serializers import (
     DecisionResolveSerializer,
     DecisionSerializer,
@@ -81,7 +81,14 @@ class ProjectListView(APIView):
         on = rules.today()
         # ?detail=1 returns objectives, members and open tasks too (saves one request per project).
         detail = params.get("detail", "").lower() in ("1", "true")
-        rows = [project_payload(p, on, detail=detail) for p in with_related(Project.objects.all(), detail=detail)]
+        # ?category=live (default) | upcoming | all: live and upcoming projects are listed separately.
+        category = params.get("category", Category.LIVE)
+        queryset = Project.objects.all()
+        if category != "all":
+            if category not in Category.values:
+                raise ValidationError({"category": "category must be live, upcoming or all."})
+            queryset = queryset.filter(category=category)
+        rows = [project_payload(p, on, detail=detail) for p in with_related(queryset, detail=detail)]
 
         health = params.get("health", "all")
         if health != "all":
@@ -113,7 +120,7 @@ class ProjectListView(APIView):
         data = ser.validated_data
         if "phase" not in data:
             start = data["start_date"]
-            data["phase"] = Phase.PLANNING if start is None else Phase.NOT_STARTED if start > rules.today() else Phase.IN_PROGRESS
+            data["phase"] = Phase.PLANNING if start is None or start > rules.today() else Phase.DEVELOPMENT
         project = Project.objects.create(progress=0, **data)
         if project.lead:
             ProjectMember.objects.create(project=project, member=project.lead, role=LEAD_ROLE)
@@ -152,6 +159,8 @@ class ProjectDetailView(APIView):
             events.append(("project.updated", f"You {'changed' if data['access_url'] else 'removed'} the project URL of {name}"))
         if "access_username_enc" in data or "access_password_enc" in data:
             events.append(("project.updated", f"You updated the login details of {name}"))
+        if "category" in data and data["category"] != project.category:
+            events.append(("project.category", f"You moved {name} to {Category(data['category']).label} Projects"))
         if "phase" in data and data["phase"] != project.phase:
             events.append(("project.phase", f"You changed {name} from {project.phase} to {data['phase']}"))
         new_lead_id = data["lead"].pk if data.get("lead") else None

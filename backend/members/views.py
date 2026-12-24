@@ -7,7 +7,7 @@ from rest_framework.views import APIView
 from activity.services import log
 from common.exceptions import Conflict
 from common.params import parse_id
-from projects.models import DEFAULT_ROLE, LEAD_ROLE, Project, ProjectMember
+from projects.models import DEFAULT_ROLE, LEAD_ROLE, Category, Project, ProjectMember
 from projects.rules import today as today_fn
 
 from .models import Member
@@ -106,10 +106,14 @@ def _sync_memberships(member: Member, wanted: list) -> None:
 
     A project the member leads cannot be dropped and keeps its lead role; change the lead on the project first.
     """
-    current = {m.project_id: m for m in ProjectMember.objects.filter(member=member).select_related("project")}
+    # Only live projects are in the list the client sends: archived and upcoming memberships are left untouched.
+    current = {
+        m.project_id: m
+        for m in ProjectMember.objects.filter(member=member, project__archived=False, project__category=Category.LIVE).select_related("project")
+    }
     # Partial updates skip serializer defaults, so a missing role is filled in here.
     wanted_by_project = {item["project"].pk: {**item, "role": item.get("role") or DEFAULT_ROLE} for item in wanted}
-    led = set(Project.objects.filter(lead=member).values_list("pk", flat=True))
+    led = set(Project.objects.filter(lead=member, category=Category.LIVE).values_list("pk", flat=True))
 
     problems = []
     for project_id in led:

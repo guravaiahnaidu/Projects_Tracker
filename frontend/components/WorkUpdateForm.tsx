@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState, type FormEvent } from "react";
-import { projectById, projects } from "@/lib/data";
+import { projects, upcomingProjects, updateProjectName } from "@/lib/data";
 import { ApiError, errorMessage, type DailyUpdateEditInput } from "@/lib/api";
 import {
   addFeedback,
@@ -12,7 +12,7 @@ import {
   type FeedbackType,
   type OverallStatus,
 } from "@/lib/dailyUpdates";
-import { numericId, serverToday } from "@/lib/store";
+import { getState, numericId, serverToday } from "@/lib/store";
 import { Combobox, DateField } from "./FormControls";
 import { useProjectTeam } from "./hooks";
 import { control, FieldNote, teamOptions, TeamStatus, workDateProblem } from "./TasksView";
@@ -48,7 +48,9 @@ export default function WorkUpdateForm({ onClose, onShared }: { onClose: () => v
   const [serverFields, setServerFields] = useState<Partial<Record<Field, string>>>({});
 
   const today = serverToday();
-  const projectOptions = [...projects].sort((a, b) => a.name.localeCompare(b.name)).map((p) => ({ value: p.id, label: p.name, hint: p.client }));
+  // The projects of the category the Daily Work Summary is showing (Live or Upcoming).
+  const categoryProjects = getState().projectCategory === "upcoming" ? upcomingProjects : projects;
+  const projectOptions = [...categoryProjects].sort((a, b) => a.name.localeCompare(b.name)).map((p) => ({ value: p.id, label: p.name, hint: p.client }));
   // Only the selected project's team (with their roles) can be chosen.
   const projectTeam = useProjectTeam(projectId);
   const employees = teamOptions(projectTeam.members);
@@ -211,7 +213,7 @@ export default function WorkUpdateForm({ onClose, onShared }: { onClose: () => v
                 }}
                 options={projectOptions}
                 placeholder="Select project"
-                emptyText={projects.length ? "No matching project" : "Create a project first"}
+                emptyText={categoryProjects.length ? "No matching project" : "Create a project first"}
                 {...a11y("project")}
               />
               {err("project")}
@@ -387,7 +389,7 @@ export function EditWorkUpdateForm({ update, onClose, onSaved }: { update: Daily
   const [serverError, setServerError] = useState("");
   const [serverFields, setServerFields] = useState<Partial<Record<EditField, string>>>({});
 
-  const project = projectById(update.projectId);
+  const projectName = updateProjectName(update);
   const items = Object.fromEntries(LISTS.map(({ key }) => [key, lines(text[key])])) as Record<ListKey, string[]>;
   const hasContent = LISTS.some(({ key }) => items[key].length) || !!notes.trim();
 
@@ -488,7 +490,7 @@ export function EditWorkUpdateForm({ update, onClose, onSaved }: { update: Daily
         <dl className="grid gap-x-4 gap-y-2 rounded-xl border border-line bg-track/30 px-4 py-3 text-sm sm:grid-cols-3">
           <div className="min-w-0">
             <dt className={meta}>Project</dt>
-            <dd className="truncate font-semibold">{project.name}</dd>
+            <dd className="truncate font-semibold">{projectName}</dd>
           </div>
           <div className="min-w-0">
             <dt className={meta}>Employee</dt>
